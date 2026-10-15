@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.2.1] - 2026-10-15
+
+### Changed
+
+- Improved GUI file list usability with multi-selection and keyboard navigation.
+- Improved support for long Windows file paths and file names.
+
 ## [0.2.0] - 2026-09-26
 
 ### Added

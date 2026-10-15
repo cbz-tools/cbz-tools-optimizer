@@ -12,6 +12,7 @@ mod lang;
 use app_config::AppConfig;
 use lang::{strings, Lang};
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -25,6 +26,7 @@ use cbz_tools_optimizer_core::{
 };
 use crossbeam_channel::{unbounded, Receiver};
 use eframe::egui;
+use egui_extras::{Column, TableBuilder};
 use egui_material_icons::icons::{
     ICON_CLEAR_ALL, ICON_CONTENT_PASTE, ICON_FOLDER_OPEN, ICON_NOTE_ADD, ICON_PLAY_ARROW,
     ICON_REMOVE, ICON_SETTINGS,
@@ -261,7 +263,9 @@ struct App {
     lang: Lang,
 
     files: Vec<FileEntry>,
-    selected: Option<usize>,
+    selected_paths: HashSet<PathBuf>,
+    selection_anchor: Option<PathBuf>,
+    selection_cursor: Option<PathBuf>,
 
     running: Arc<AtomicBool>,
     progress: Arc<Mutex<(usize, usize)>>,
@@ -298,7 +302,9 @@ impl App {
             config,
             lang,
             files: Vec::new(),
-            selected: None,
+            selected_paths: HashSet::new(),
+            selection_anchor: None,
+            selection_cursor: None,
             running: Arc::new(AtomicBool::new(false)),
             progress: Arc::new(Mutex::new((0, 0))),
             status_rx: None,
@@ -324,6 +330,171 @@ impl App {
                 status: FileStatus::Pending,
             });
         }
+        self.reconcile_selection();
+    }
+
+    fn select_all(&mut self) {
+        self.selected_paths = self.files.iter().map(|entry| entry.path.clone()).collect();
+        let cursor_exists = self
+            .selection_cursor
+            .as_ref()
+            .is_some_and(|cursor| self.files.iter().any(|entry| &entry.path == cursor));
+        if !cursor_exists {
+            self.selection_cursor = self.files.first().map(|entry| entry.path.clone());
+        }
+        let anchor_exists = self
+            .selection_anchor
+            .as_ref()
+            .is_some_and(|anchor| self.files.iter().any(|entry| &entry.path == anchor));
+        if !anchor_exists {
+            self.selection_anchor = self.selection_cursor.clone();
+        }
+    }
+
+    fn reconcile_selection(&mut self) {
+        let existing_paths: HashSet<PathBuf> =
+            self.files.iter().map(|entry| entry.path.clone()).collect();
+        self.selected_paths
+            .retain(|path| existing_paths.contains(path));
+
+        let anchor_exists = self
+            .selection_anchor
+            .as_ref()
+            .is_some_and(|anchor| existing_paths.contains(anchor));
+        if !anchor_exists {
+            self.selection_anchor = self
+                .selection_cursor
+                .as_ref()
+                .filter(|cursor| existing_paths.contains(*cursor))
+                .cloned()
+                .or_else(|| {
+                    self.files
+                        .iter()
+                        .find(|entry| self.selected_paths.contains(&entry.path))
+                        .map(|entry| entry.path.clone())
+                });
+        }
+
+        if self.selected_paths.is_empty() {
+            self.selection_anchor = None;
+        }
+
+        let cursor_exists = self
+            .selection_cursor
+            .as_ref()
+            .is_some_and(|cursor| existing_paths.contains(cursor));
+        if !cursor_exists {
+            self.selection_cursor = self
+                .files
+                .iter()
+                .find(|entry| self.selected_paths.contains(&entry.path))
+                .map(|entry| entry.path.clone());
+        }
+    }
+
+    fn apply_row_selection(&mut self, index: usize, path: PathBuf, ctrl: bool, shift: bool) {
+        if shift {
+            let anchor_index = self
+                .selection_anchor
+                .as_ref()
+                .and_then(|anchor| self.files.iter().position(|entry| &entry.path == anchor));
+            let anchor_index = anchor_index.unwrap_or(index);
+            if anchor_index == index && self.selection_anchor.as_ref() != Some(&path) {
+                self.selection_anchor = Some(path.clone());
+            }
+
+            let start = anchor_index.min(index);
+            let end = anchor_index
+                .max(index)
+                .min(self.files.len().saturating_sub(1));
+            if !ctrl {
+                self.selected_paths.clear();
+            }
+            self.selected_paths.extend(
+                self.files[start..=end]
+                    .iter()
+                    .map(|entry| entry.path.clone()),
+            );
+        } else if ctrl {
+            if !self.selected_paths.remove(&path) {
+                self.selection_anchor = Some(path.clone());
+                self.selected_paths.insert(path.clone());
+            } else if self.selected_paths.is_empty() {
+                self.selection_anchor = None;
+            }
+        } else {
+            self.selected_paths.clear();
+            self.selected_paths.insert(path.clone());
+            self.selection_anchor = Some(path.clone());
+        }
+        self.selection_cursor = Some(path);
+    }
+
+    fn move_selection_cursor(&mut self, up: bool, extend: bool) -> Option<usize> {
+        if self.files.is_empty() {
+            return None;
+        }
+
+        let cursor_index = self
+            .selection_cursor
+            .as_ref()
+            .and_then(|cursor| self.files.iter().position(|entry| &entry.path == cursor))
+            .or_else(|| {
+                self.selection_anchor
+                    .as_ref()
+                    .and_then(|anchor| self.files.iter().position(|entry| &entry.path == anchor))
+            });
+        let next_index = match cursor_index {
+            Some(index) if up => index.checked_sub(1)?,
+            Some(index) if index + 1 < self.files.len() => index + 1,
+            Some(_) => return None,
+            None if up => self.files.len() - 1,
+            None => 0,
+        };
+        let path = self.files[next_index].path.clone();
+
+        if extend {
+            let anchor_path = self
+                .selection_anchor
+                .as_ref()
+                .filter(|anchor| self.files.iter().any(|entry| &entry.path == *anchor))
+                .cloned()
+                .or_else(|| cursor_index.map(|index| self.files[index].path.clone()))
+                .unwrap_or_else(|| path.clone());
+            let anchor_index = self
+                .files
+                .iter()
+                .position(|entry| entry.path == anchor_path)
+                .unwrap_or(next_index);
+            let start = anchor_index.min(next_index);
+            let end = anchor_index.max(next_index);
+            self.selection_anchor = Some(anchor_path);
+            self.selection_cursor = Some(path);
+            self.selected_paths.clear();
+            self.selected_paths.extend(
+                self.files[start..=end]
+                    .iter()
+                    .map(|entry| entry.path.clone()),
+            );
+        } else {
+            self.selected_paths.clear();
+            self.selected_paths.insert(path.clone());
+            self.selection_anchor = Some(path.clone());
+            self.selection_cursor = Some(path);
+        }
+
+        Some(next_index)
+    }
+
+    fn remove_selected_files(&mut self) {
+        if self.running.load(Ordering::Relaxed) || self.selected_paths.is_empty() {
+            return;
+        }
+
+        self.files
+            .retain(|entry| !self.selected_paths.contains(&entry.path));
+        self.selected_paths.clear();
+        self.reconcile_selection();
     }
 
     fn build_optimize_config(&self) -> OptimizeConfig {
@@ -419,6 +590,7 @@ impl App {
                 status: FileStatus::Pending,
             })
             .collect();
+        self.reconcile_selection();
 
         let total = self.files.len();
         if total == 0 {
@@ -498,51 +670,55 @@ impl eframe::App for App {
         }
 
         // Drain status channel
-        if let Some(rx) = &self.status_rx {
-            while let Ok(update) = rx.try_recv() {
-                match update {
-                    StatusUpdate::Processing(path) => {
-                        if let Some(e) = self.files.iter_mut().find(|e| e.path == path) {
-                            e.status = FileStatus::Processing;
-                        }
+        let updates = self
+            .status_rx
+            .as_ref()
+            .map(|rx| std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        for update in updates {
+            match update {
+                StatusUpdate::Processing(path) => {
+                    if let Some(e) = self.files.iter_mut().find(|e| e.path == path) {
+                        e.status = FileStatus::Processing;
                     }
-                    StatusUpdate::Done(path) => {
-                        // Remove completed entry from the list
-                        self.files.retain(|e| e.path != path);
-                        let mut p = self.progress.lock().unwrap();
-                        p.0 += 1;
+                }
+                StatusUpdate::Done(path) => {
+                    // Remove completed entry from the list
+                    self.files.retain(|e| e.path != path);
+                    self.selected_paths.remove(&path);
+                    self.reconcile_selection();
+                    let mut p = self.progress.lock().unwrap();
+                    p.0 += 1;
+                }
+                StatusUpdate::Skipped(path, reason) => {
+                    if let Some(e) = self.files.iter_mut().find(|e| e.path == path) {
+                        e.status = FileStatus::Skipped(reason);
                     }
-                    StatusUpdate::Skipped(path, reason) => {
-                        if let Some(e) = self.files.iter_mut().find(|e| e.path == path) {
-                            e.status = FileStatus::Skipped(reason);
-                        }
-                        let mut p = self.progress.lock().unwrap();
-                        p.0 += 1;
-                    }
-                    StatusUpdate::Error(path, msg) => {
-                        if path.as_os_str().is_empty() {
-                            // Mark all pending/processing as error
-                            for e in self.files.iter_mut() {
-                                if e.status == FileStatus::Processing
-                                    || e.status == FileStatus::Pending
-                                {
-                                    e.status = FileStatus::Error(msg.clone());
-                                }
+                    let mut p = self.progress.lock().unwrap();
+                    p.0 += 1;
+                }
+                StatusUpdate::Error(path, msg) => {
+                    if path.as_os_str().is_empty() {
+                        // Mark all pending/processing as error
+                        for e in self.files.iter_mut() {
+                            if e.status == FileStatus::Processing || e.status == FileStatus::Pending
+                            {
+                                e.status = FileStatus::Error(msg.clone());
                             }
-                        } else if let Some(e) = self.files.iter_mut().find(|e| e.path == path) {
-                            e.status = FileStatus::Error(msg);
                         }
-                        let mut p = self.progress.lock().unwrap();
-                        p.0 += 1;
+                    } else if let Some(e) = self.files.iter_mut().find(|e| e.path == path) {
+                        e.status = FileStatus::Error(msg);
                     }
-                    StatusUpdate::AllDone {
-                        elapsed,
-                        input_bytes,
-                        output_bytes,
-                    } => {
-                        self.completion_msg =
-                            Some(format_completion(input_bytes, output_bytes, elapsed));
-                    }
+                    let mut p = self.progress.lock().unwrap();
+                    p.0 += 1;
+                }
+                StatusUpdate::AllDone {
+                    elapsed,
+                    input_bytes,
+                    output_bytes,
+                } => {
+                    self.completion_msg =
+                        Some(format_completion(input_bytes, output_bytes, elapsed));
                 }
             }
         }
@@ -698,6 +874,29 @@ impl eframe::App for App {
         // ── Central panel: file list + buttons ────────────────────────────
         egui::CentralPanel::default().show(ctx, |ui| {
             let s = strings(&self.lang);
+            let shortcuts_blocked = self.show_settings || self.show_about || self.show_bulk_add;
+            let (ctrl_a, arrow_up, arrow_down, shift, delete_pressed) = if shortcuts_blocked {
+                (false, false, false, false, false)
+            } else {
+                ctx.input(|i| {
+                    (
+                        i.key_pressed(egui::Key::A) && i.modifiers.ctrl,
+                        i.key_pressed(egui::Key::ArrowUp),
+                        i.key_pressed(egui::Key::ArrowDown),
+                        i.modifiers.shift,
+                        i.key_pressed(egui::Key::Delete),
+                    )
+                })
+            };
+            if ctrl_a {
+                self.select_all();
+            }
+            let mut scroll_to_row = None;
+            if arrow_up {
+                scroll_to_row = self.move_selection_cursor(true, shift);
+            } else if arrow_down {
+                scroll_to_row = self.move_selection_cursor(false, shift);
+            }
 
             if self.files.is_empty() {
                 ui.centered_and_justified(|ui| {
@@ -705,69 +904,94 @@ impl eframe::App for App {
                 });
             } else {
                 // File list table
-                let available = ui.available_height() - 36.0;
-                egui::ScrollArea::vertical()
-                    .max_height(available)
-                    .show(ui, |ui| {
-                        egui::Grid::new("file_list")
-                            .num_columns(2)
-                            .striped(true)
-                            .min_col_width(100.0)
-                            .show(ui, |ui| {
-                                // Header
-                                ui.label(egui::RichText::new(s.col_file).strong());
+                let available = (ui.available_height() - 36.0).max(40.0);
+                let mut clicked_row: Option<(usize, PathBuf, bool, bool)> = None;
+                let table = TableBuilder::new(ui)
+                    .id_salt("file_list")
+                    .striped(true)
+                    .max_scroll_height(available)
+                    .column(Column::remainder().at_least(100.0))
+                    .column(Column::auto().at_least(100.0));
+                let table = if let Some(index) = scroll_to_row {
+                    table.scroll_to_row(index, None)
+                } else {
+                    table
+                };
+                table
+                    .header(22.0, |mut header| {
+                        header.col(|ui| {
+                            ui.label(egui::RichText::new(s.col_file).strong());
+                        });
+                        header.col(|ui| {
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(egui::RichText::new(s.col_status).strong());
+                                },
+                            );
+                        });
+                    })
+                    .body(|body| {
+                        body.rows(24.0, self.files.len(), |mut row| {
+                            let i = row.index();
+                            let entry = &self.files[i];
+                            let name = entry
+                                .path
+                                .file_name()
+                                .and_then(|n| n.to_str())
+                                .unwrap_or("?");
+                            let is_selected = self.selected_paths.contains(&entry.path);
+                            let row_id = egui::Id::new(("file_list_row", &entry.path));
+
+                            let (status_text, color) = match &entry.status {
+                                FileStatus::Pending => (s.status_pending, egui::Color32::GRAY),
+                                FileStatus::Processing => {
+                                    (s.status_processing, egui::Color32::from_rgb(100, 180, 255))
+                                }
+                                FileStatus::Skipped(_) => {
+                                    (s.status_skipped, egui::Color32::from_rgb(255, 200, 50))
+                                }
+                                FileStatus::Error(_) => {
+                                    (s.status_error, egui::Color32::from_rgb(255, 80, 80))
+                                }
+                            };
+
+                            row.set_selected(is_selected);
+                            row.col(|ui| {
+                                let rect = ui.max_rect();
+                                ui.label(name);
+                                let response =
+                                    ui.interact(rect, row_id.with("file"), egui::Sense::click());
+                                if response.clicked() {
+                                    let (ctrl, shift) =
+                                        ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                    clicked_row = Some((i, entry.path.clone(), ctrl, shift));
+                                }
+                            });
+                            row.col(|ui| {
+                                let rect = ui.max_rect();
                                 ui.with_layout(
                                     egui::Layout::right_to_left(egui::Align::Center),
                                     |ui| {
-                                        ui.label(egui::RichText::new(s.col_status).strong());
+                                        ui.colored_label(color, status_text);
                                     },
                                 );
-                                ui.end_row();
-
-                                let mut clicked_idx: Option<usize> = None;
-                                for (i, entry) in self.files.iter().enumerate() {
-                                    let name = entry
-                                        .path
-                                        .file_name()
-                                        .and_then(|n| n.to_str())
-                                        .unwrap_or("?");
-
-                                    let is_sel = self.selected == Some(i);
-                                    if ui.selectable_label(is_sel, name).clicked() {
-                                        clicked_idx = Some(i);
-                                    }
-
-                                    let (status_text, color) = match &entry.status {
-                                        FileStatus::Pending => {
-                                            (s.status_pending.to_string(), egui::Color32::GRAY)
-                                        }
-                                        FileStatus::Processing => (
-                                            s.status_processing.to_string(),
-                                            egui::Color32::from_rgb(100, 180, 255),
-                                        ),
-                                        FileStatus::Skipped(_) => (
-                                            s.status_skipped.to_string(),
-                                            egui::Color32::from_rgb(255, 200, 50),
-                                        ),
-                                        FileStatus::Error(_) => (
-                                            s.status_error.to_string(),
-                                            egui::Color32::from_rgb(255, 80, 80),
-                                        ),
-                                    };
-
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.colored_label(color, status_text);
-                                        },
-                                    );
-                                    ui.end_row();
-                                }
-                                if let Some(i) = clicked_idx {
-                                    self.selected = Some(i);
+                                let response =
+                                    ui.interact(rect, row_id.with("status"), egui::Sense::click());
+                                if response.clicked() {
+                                    let (ctrl, shift) =
+                                        ctx.input(|i| (i.modifiers.ctrl, i.modifiers.shift));
+                                    clicked_row = Some((i, entry.path.clone(), ctrl, shift));
                                 }
                             });
+                        });
                     });
+                if let Some((index, path, ctrl, shift)) = clicked_row {
+                    self.apply_row_selection(index, path, ctrl, shift);
+                }
+            }
+            if delete_pressed && !is_running {
+                self.remove_selected_files();
             }
 
             ui.separator();
@@ -810,7 +1034,7 @@ impl eframe::App for App {
 
                 // Remove selected
                 let remove_clicked = ui
-                    .add_enabled_ui(!is_running && self.selected.is_some(), |ui| {
+                    .add_enabled_ui(!is_running && !self.selected_paths.is_empty(), |ui| {
                         ui.add_sized(
                             [0.0, 28.0],
                             egui::Button::new(btn_label(ICON_REMOVE, s.remove)),
@@ -819,11 +1043,7 @@ impl eframe::App for App {
                     .inner
                     .clicked();
                 if remove_clicked {
-                    if let Some(i) = self.selected.take() {
-                        if i < self.files.len() {
-                            self.files.remove(i);
-                        }
-                    }
+                    self.remove_selected_files();
                 }
 
                 // Clear
@@ -838,7 +1058,16 @@ impl eframe::App for App {
                     .clicked();
                 if clear_clicked {
                     self.files.clear();
-                    self.selected = None;
+                    self.selected_paths.clear();
+                    self.selection_anchor = None;
+                    self.selection_cursor = None;
+                }
+
+                if !self.selected_paths.is_empty() {
+                    let count = s
+                        .selection_count
+                        .replace("{count}", &self.selected_paths.len().to_string());
+                    ui.label(egui::RichText::new(count).size(13.0));
                 }
             });
         });

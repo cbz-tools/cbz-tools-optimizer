@@ -19,6 +19,7 @@ env_logger.workspace = true
 # GUI framework
 eframe = { version = "0.29", features = ["default"] }
 egui = "0.29"
+egui_extras = { version = "0.29", default-features = false }
 # Channel bridge between GUI and processing thread
 crossbeam-channel = "0.5"
 # Config persistence

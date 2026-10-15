@@ -42,28 +42,46 @@ struct WorkOwnership {
 impl WorkOwnership {
     fn create(output_path: &Path) -> Result<(Self, File)> {
         let parent = output_path.parent().unwrap_or(Path::new("."));
-        let output_name = output_path
-            .file_name()
-            .map(|name| name.to_string_lossy())
-            .unwrap_or_else(|| std::borrow::Cow::Borrowed("output"));
         let process_id = std::process::id();
-        let sequence = WORK_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-        let work_path = parent.join(format!(
-            ".{OPTIMIZER_IDENTIFIER}-{output_name}-{process_id}-{sequence}.work"
-        ));
-        let work_file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&work_path)
-            .with_context(|| {
-                format!(
-                    "Failed to create optimizer work file: {}",
-                    work_path.display()
-                )
-            })?;
-        // Never reuse or scan for stale work files; create_new leaves an
-        // interrupted file available for inspection instead.
-        Ok((Self { work_path }, work_file))
+        for _ in 0..1024 {
+            let sequence = WORK_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+            let work_path = parent.join(format!(
+                ".{OPTIMIZER_IDENTIFIER}-{process_id}-{sequence}.work"
+            ));
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&work_path)
+            {
+                Ok(work_file) => return Ok((Self { work_path }, work_file)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!(
+                            "Failed to create optimizer work file: {}",
+                            work_path.display()
+                        )
+                    });
+                }
+            }
+        }
+        anyhow::bail!(
+            "Could not reserve a unique optimizer work file in {}",
+            parent.display()
+        )
+    }
+}
+
+impl Drop for WorkOwnership {
+    fn drop(&mut self) {
+        match fs::remove_file(&self.work_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => log::warn!(
+                "Could not remove optimizer work file {} after processing: {error}",
+                self.work_path.display()
+            ),
+        }
     }
 }
 
@@ -436,7 +454,8 @@ where
     match result {
         Ok(()) => Ok(Some((plan.output_path.clone(), input_bytes))),
         Err(error) => {
-            // Keep the work file for post-crash/error inspection.
+            // Drop removes only this invocation's work file. Stale files from
+            // interrupted processes are never opened or reused.
             drop(ownership);
             Err(error)
         }
@@ -879,23 +898,10 @@ fn finalize_work_file(work_path: &Path, output_path: &Path, mode: &OverwriteMode
 
 #[cfg(windows)]
 fn finalize_overwrite(work_path: &Path, output_path: &Path) -> Result<()> {
-    let Some(output_name) = output_path.file_name() else {
-        anyhow::bail!("Output path has no filename: {}", output_path.display());
-    };
-    let parent = output_path.parent().unwrap_or(Path::new("."));
-    let backup_path = parent.join(format!(".cbz-opt-{}.backup", output_name.to_string_lossy()));
-    // A backup without a destination means a previous process was interrupted
-    // after staging the old output but before installing its finished work.
-    // Preserve it as the rollback copy; it is removed only after this run's
-    // work file has been installed successfully.
-    if backup_path.exists() && output_path.exists() {
-        fs::remove_file(&backup_path).with_context(|| {
-            format!(
-                "Failed to remove superseded optimizer backup: {}",
-                backup_path.display()
-            )
-        })?;
-    }
+    let backup_path = select_backup_path(output_path)?;
+    // A matching backup without a destination means a previous process was
+    // interrupted after staging the old output. Keep it until the new output
+    // has been installed successfully, then remove only that backup.
     if output_path.exists() {
         fs::rename(output_path, &backup_path).with_context(|| {
             format!("Failed to stage existing output: {}", output_path.display())
@@ -932,6 +938,91 @@ fn finalize_overwrite(work_path: &Path, output_path: &Path) -> Result<()> {
             }
         }
     }
+}
+
+#[cfg(windows)]
+fn select_backup_path(output_path: &Path) -> Result<PathBuf> {
+    let output_name = output_path
+        .file_name()
+        .ok_or_else(|| anyhow::anyhow!("Output path has no filename: {}", output_path.display()))?;
+    let parent = output_path.parent().unwrap_or(Path::new("."));
+    let legacy_name = format!(".cbz-opt-{}.backup", output_name.to_string_lossy());
+    let hash = backup_name_hash(&output_name.to_string_lossy().to_lowercase());
+    let primary = if legacy_name.encode_utf16().count() <= 255 {
+        parent.join(legacy_name)
+    } else {
+        parent.join(format!(".cbz-opt-{hash:032x}.backup"))
+    };
+
+    if !output_path.exists() {
+        if is_backup_file(&primary)? {
+            return Ok(primary);
+        }
+        for suffix in 1..=9999 {
+            let candidate = parent.join(format!(".cbz-opt-{hash:032x}-{suffix}.backup"));
+            if is_backup_file(&candidate)? {
+                return Ok(candidate);
+            }
+        }
+        if !backup_path_entry_exists(&primary)? {
+            return Ok(primary);
+        }
+    } else if !backup_path_entry_exists(&primary)? {
+        return Ok(primary);
+    }
+
+    for suffix in 1..=9999 {
+        let candidate = parent.join(format!(".cbz-opt-{hash:032x}-{suffix}.backup"));
+        if !backup_path_entry_exists(&candidate)? {
+            return Ok(candidate);
+        }
+    }
+    anyhow::bail!(
+        "Could not find an available optimizer backup filename for {}",
+        output_path.display()
+    )
+}
+
+#[cfg(windows)]
+fn backup_path_entry_exists(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "Failed to inspect optimizer backup path: {}",
+                path.display()
+            )
+        }),
+    }
+}
+
+#[cfg(windows)]
+fn is_backup_file(path: &Path) -> Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) => Ok(metadata.file_type().is_file()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error).with_context(|| {
+            format!(
+                "Failed to inspect optimizer backup path: {}",
+                path.display()
+            )
+        }),
+    }
+}
+
+#[cfg(windows)]
+fn backup_name_hash(name: &str) -> u128 {
+    const OFFSET_BASIS: u128 = 0x6c62272e07bb014262b821756295c58d;
+    const PRIME: u128 = 0x0000000001000000000000000000013b;
+
+    name.encode_utf16().fold(OFFSET_BASIS, |mut hash, unit| {
+        for byte in unit.to_le_bytes() {
+            hash ^= u128::from(byte);
+            hash = hash.wrapping_mul(PRIME);
+        }
+        hash
+    })
 }
 
 #[cfg(not(windows))]
