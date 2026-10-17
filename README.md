@@ -1,6 +1,6 @@
 # cbz-tools-optimizer
 
-High-performance CBZ optimizer built in Rust — batch resize, compress, and convert images (JPEG/PNG/WebP/AVIF/GIF) from ZIP/CBZ/RAR/CBR archives and image-based EPUBs, fully offline.
+High-performance CBZ optimizer built in Rust — batch resize, compress, and convert images (JPEG/PNG/WebP/AVIF/BMP/TIFF/GIF) from ZIP/CBZ/RAR/CBR archives and image-based EPUBs, fully offline. Supports animated WebP and converts animated GIFs to animated WebP while retaining animation timing and loop behavior.
 CLI for Windows / Linux / macOS. Windows GUI included.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
@@ -26,9 +26,9 @@ Extract the archive and run `cbz-opt.exe` or `cbz-opt-gui.exe` directly. No inst
 | | |
 |---|---|
 | 📦 **Storage savings** | Significantly reduce file size — real-world result: **9.0 GB → 647.6 MB (-93%)** in 1m 35s |
-| 🔄 **Format conversion** | Convert JPEG / PNG / WebP / AVIF in bulk — resize and convert in a single pass |
+| 🔄 **Format conversion** | Convert JPEG / PNG / WebP / AVIF / BMP / TIFF / static GIF in bulk; animated GIFs are converted to animated WebP |
 | ⚡ **Speed** | Parallel processing across archives and images via rayon, fast image resizing, and native JPEG/WebP codecs |
-| 🖥️ **Cross-platform** | Windows / Linux / macOS — single binary, no install |
+| 🖥️ **Cross-platform** | Windows / Linux / macOS — CLI without an installer |
 | 🎯 **Device-ready presets** | iPad, Kindle, 4K and more — one flag to optimize for your device |
 | 🤖 **Script-friendly** | Batch CLI with JSON output for automation and pipeline integration |
 | 🖱️ **GUI included** | Windows drag-and-drop GUI — no CLI knowledge required |
@@ -65,24 +65,27 @@ cbz-opt --output-dir ./output input.cbz
 ### Format Conversion
 
 ```bash
-# Convert all images to WebP (no resize)
+# Convert static images to lossless WebP (no resize)
 cbz-opt --output-format webp --convert-only input.cbz
 
 # Convert Animated GIF entries to Animated WebP (no resize)
-# Animated GIF input is converted to Animated WebP regardless of --output-format
+# Animated GIFs use a dedicated path regardless of --output-format
 cbz-opt --convert-only input-with-animated-gif.zip
 
-# Convert to AVIF for maximum compression (no resize)
+# Convert static images to AVIF (no resize)
 cbz-opt --output-format avif --convert-only *.cbz
 
-# Resize AND convert to WebP in one pass
+# Resize AND convert static images to WebP in one pass
 cbz-opt --preset ipad --output-format webp input.cbz
 
-# Convert PNG to JPEG (no resize)
+# Convert PNG and other static images to JPEG (no resize)
 cbz-opt --output-format jpeg --convert-only input.cbz
+
+# Keep original formats for images that do not require resizing
+cbz-opt --output-format original input.cbz
 ```
 
-> **`--convert-only`**: skips resizing entirely. Same-format files are passed through without re-encoding — zero quality loss.
+> **`--convert-only`**: skips resizing entirely. A static image whose input and requested output formats match is passed through without re-encoding. Animated WebP is also passed through when the requested format is `webp` or `original`. **Animated GIF is an exception:** it is converted to animated WebP even in `--convert-only` mode (unless the output-size policy retains the original GIF).
 
 ### Options
 
@@ -91,17 +94,17 @@ cbz-opt --output-format jpeg --convert-only input.cbz
 | `--preset` | `ipad` | Size preset (see table below) |
 | `-W`, `--max-width` | — | Maximum width in pixels (`--preset custom` only) |
 | `-H`, `--max-height` | — | Maximum height in pixels (`--preset custom` only) |
-| `-q`, `--quality` | 85 | Lossy quality (1–100) — used by JPEG output and resized animated WebP |
+| `-q`, `--quality` | 85 | Lossy quality (1–100) for JPEG output and animated WebP encoding; in the GUI the common quality slider is enabled only for JPEG or `original` without `--convert-only` |
 | `-s`, `--suffix` | `_new` | Output filename suffix |
 | `-o`, `--output-dir` | (same as input) | Output directory |
-| `-t`, `--threads` | 0 (auto) | Number of threads (0 = half of logical CPUs) |
-| `--output-format` | `jpeg` | Output image format: `jpeg` / `png` / `webp` / `avif` / `original` |
-| `--convert-only` | — | Convert format only — skip resize entirely. `--preset` / `-W` / `-H` are ignored. Same-format files are passed through without re-encoding (zero degradation) |
+| `-t`, `--threads` | 0 (auto) | Number of threads (0 = half of logical CPUs, minimum 1) |
+| `--output-format` | `jpeg` | Static image output: `jpeg` / `png` / `webp` (lossless) / `avif` / `original`. Animated WebP remains WebP; animated GIF normally becomes animated WebP |
+| `--convert-only` | — | Convert format without resizing; ignores `--preset`, `-W`, and `-H`. Matching static formats are passed through, subject to the animation exceptions above |
 | `--resize-filter` | `catmull-rom` | Static image resize interpolation: `bilinear`, `catmull-rom`, or `lanczos3` |
-| `--animated-webp-filter` | `bilinear` | Animated WebP resize interpolation: `bilinear` (fast/smooth), `catmull-rom` (sharper bicubic), or `lanczos3` (highest-detail comparison; slowest) |
+| `--animated-webp-filter` | `bilinear` | Animated WebP/GIF resize interpolation: `bilinear` (fast/smooth), `catmull-rom` (sharper bicubic), or `lanczos3` (slowest) |
 | `--animated-webp-keyframes` | `bounded` | Animated WebP keyframe policy: `bounded` uses the interval below; `disabled` does not force periodic keyframes and ignores `kmin` / `kmax` |
-| `--animated-webp-kmin` / `--animated-webp-kmax` | `3` / `5` | Minimum / maximum distance between animated-WebP key frames (`kmax >= 2`, `0 <= kmin < kmax`, `kmin >= kmax / 2 + 1`) |
-| `--animated-webp-output-policy` | `always-use-encoded` | Animated WebP output size policy: write the high-quality resized result (default), or use `keep-original-if-larger` to retain an oversized source entry instead |
+| `--animated-webp-kmin` / `--animated-webp-kmax` | `3` / `5` | Minimum / maximum keyframe distance (`kmax >= 2`, `0 <= kmin < kmax`, `kmin > kmax / 2`, using integer division) |
+| `--animated-webp-output-policy` | `always-use-encoded` | `always-use-encoded` writes the encoded animation; `keep-original-if-larger` retains the original animated WebP **or GIF** entry if encoding makes it larger |
 | `--log-mode` | `cli` | Log output: `cli` / `silent` / `both` / `file` |
 | `--overwrite-mode` | `skip` | Output conflict resolution: `skip` / `overwrite` / `rename` |
 | `--json` | — | Output progress as JSON lines (for scripting and automation) |
@@ -138,19 +141,21 @@ EPUB input follows the spine reading order and includes page images referenced b
 
 ### Images
 
-| Format | Input | Output |
+| Format | Input | Output behavior |
 |---|---|---|
-| JPEG | Yes | Yes |
-| PNG | Yes | Yes |
-| WebP (static) | Yes | Yes |
-| WebP (animated) | Yes | Re-encoded as animated WebP |
-| AVIF | Yes | Yes |
-| BMP | Yes | Converted to output format |
-| TIFF | Yes | Converted to output format |
-| GIF (static) | Yes | Yes |
-| GIF (animated) | Yes | Animated WebP |
+| JPEG | Yes | JPEG, another selected static output format, or original format |
+| PNG | Yes | PNG, another selected static output format, or original format |
+| WebP (static) | Yes | WebP, another selected static output format, or original format |
+| WebP (animated) | Yes | Animated WebP; may be kept byte-identical rather than re-encoded |
+| AVIF | Yes | AVIF, another selected static output format, or original format |
+| BMP | Yes | Converted to selected format; `original` can retain BMP |
+| TIFF | Yes | Converted to selected format; `original` can retain TIFF |
+| GIF (static) | Yes | Kept as GIF only if `original` and no resize is needed; otherwise converted (resized `original` → PNG) |
+| GIF (animated) | Yes | Animated WebP; optionally retains original GIF if the encoded result is larger |
 
-Static images are resized and re-encoded using the selected output format and quality settings. Static GIFs are decoded through the GIF-specific path and then use the static pipeline; `original` keeps an in-bounds static GIF byte-identical, while a resized `original` GIF is written as PNG because GIF encoding is not included. Animated WebP and animated GIF use dedicated paths that preserve frame timing, loop count, and animation; animated GIF input is converted to Animated WebP regardless of `--output-format`, except that `keep-original-if-larger` may retain the source GIF and its original entry name. Animated WebP resize and keyframe behavior can be configured with the corresponding `--animated-webp-*` options. BMP and TIFF inputs are converted to the selected output format. AVIF is supported as both input and output.
+**Static images:** By default, supported static images are resized if needed and encoded in the selected output format. `--output-format original` uses the input format, with one exception: a static GIF needing resize becomes lossless PNG because GIF encoding is not provided. A static GIF without resize in `original` mode is kept byte-identical. `--convert-only` preserves matching static formats byte-identically and suppresses all resizing. BMP and TIFF can be retained with `original` or converted to another selected static format.
+
+**Animated images:** Animated WebP remains animated WebP irrespective of the static `--output-format`. Animated GIF normally becomes animated WebP, also irrespective of `--output-format`. Dedicated processing paths preserve animation timing and loop behavior. `--convert-only` does not resize animated GIF frames, but still converts them to WebP. For animated WebP, `--convert-only` with `webp` or `original` passes the original bytes through. In other modes, animated WebP may also remain unchanged when no resize is necessary. The `keep-original-if-larger` policy can retain either an animated WebP or an animated GIF entry if the encoded result is larger; the original entry extension is kept as well.
 
 ---
 
@@ -169,6 +174,8 @@ Static images are resized and re-encoded using the selected output format and qu
 - `cbz-opt.exe` is **not** required alongside the GUI — image processing is built in
 - Supports English / 中文 / 日本語 (language selector in the menu bar)
 - Settings are saved automatically to `cbz-opt-gui.toml` in the same folder
+- The GUI's quality slider is enabled for JPEG output, or `original` without Convert Only; animated WebP uses the common saved quality setting even when the slider is disabled
+- Animated GIF and animated WebP processing options are grouped in the animated WebP settings
 
 ---
 
@@ -204,20 +211,21 @@ Please use the provided issue templates.
 Multiple ZIP/CBZ/RAR/CBR/EPUB files
   └── process archives in parallel
         └── process image entries in parallel
-              ├── Static images
-              │     └── decode → resize if needed → encode
-              │
+              ├── Static JPEG / PNG / WebP / AVIF / BMP / TIFF
+              │     └── pass through if applicable, otherwise decode → resize if needed → encode
+              ├── Static GIF
+              │     └── keep unchanged for in-bounds Original, otherwise decode → resize if needed → encode (PNG for resized Original)
               ├── Animated WebP
-              │     └── animated decode → resize if needed → encode
-              │
+              │     └── keep unchanged when applicable, otherwise animated decode → resize if needed → encode
               └── Animated GIF
-                    └── GIF decode → Animated WebP encode
+                    └── frame-by-frame GIF decode → optional resize → animated WebP encode
+                          └── optionally keep original GIF if encoding is larger
 ```
 
 - EPUB image books are read in OPF spine order. Referenced page images are sent through the same optimizer settings and processing pipeline as archive images; EPUB output uses the existing CBZ naming and overwrite rules.
-- Images already within the pixel-dimension limit are not resized, but are still encoded into the selected output format in normal mode. To preserve their bytes, use `--convert-only` with the matching output format.
-- Animated WebP and Animated GIF are processed through dedicated animation paths that preserve frame timing, loop count, and animation.
-- Animated GIF frames are decoded and encoded sequentially. Animated GIF input is converted to Animated WebP; `--convert-only` leaves the canvas dimensions unchanged.
+- In normal mode, static images within the dimension limit are generally re-encoded to the selected format; `original` static GIF is an exception and remains byte-identical when no resize is needed. Use `--convert-only` with a matching output format to retain unchanged static image bytes.
+- Animated WebP and GIF have dedicated animation pipelines that preserve frame timing, loop count, and animation. They do not necessarily honor the selected static output format.
+- Animated GIF frames are decoded and encoded sequentially. GIF animation is converted to animated WebP unless `keep-original-if-larger` retains it; `--convert-only` leaves canvas dimensions unchanged.
 - JPEG DCT pre-scaling is deliberately conservative: the final target dimensions receive a 20% guard, and only 1/4, 1/2, or full decode are considered so the DCT result does not undershoot the guarded target.
 - Each archive is processed independently; one failure does not abort others.
 - Default thread count is **half of logical CPUs** to avoid saturating the system (override with `--threads N`).
