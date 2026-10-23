@@ -27,6 +27,7 @@ fn main() {
         });
 
         let mut res = winres::WindowsResource::new();
+        println!("cargo:rerun-if-changed=assets/icon.ico");
         res.set_icon("assets/icon.ico");
         res.compile().expect("winres compile failed");
     }

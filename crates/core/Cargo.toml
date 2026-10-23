@@ -18,16 +18,16 @@ webp-anim.workspace = true
 zengif.workspace = true
 rayon.workspace = true
 zip.workspace = true
+# Feature-only dependency: zip/deflate-flate2 does not select a flate2 backend.
+flate2.workspace = true
 quick-xml.workspace = true
+# unrar supplies unrar_sys and its static native build transitively.
 unrar = { workspace = true, optional = true }
-unrar_sys = { workspace = true, optional = true }
 anyhow.workspace = true
-thiserror.workspace = true
 serde.workspace = true
-serde_json.workspace = true
 log.workspace = true
 clap = { version = "4", features = ["derive"], optional = true }
 
 [features]
 clap = ["dep:clap"]
-rar = ["dep:unrar", "dep:unrar_sys"]
+rar = ["dep:unrar"]

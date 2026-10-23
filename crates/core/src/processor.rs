@@ -17,6 +17,32 @@ enum ArchiveOutcome {
     Done { input_bytes: u64, output_bytes: u64 },
     Skipped,
     Failed,
+    Cancelled,
+}
+
+/// Result of a GUI invocation. Cancellation is distinct from failure and success.
+#[derive(Debug)]
+pub struct GuiJobResult {
+    pub succeeded: usize,
+    pub skipped: usize,
+    pub failed: usize,
+    pub cancelled: Vec<PathBuf>,
+}
+
+// A pipeline failure stops only its archive. A user request stops the entire job.
+struct PipelineCancellation {
+    failed: AtomicBool,
+    requested: Arc<AtomicBool>,
+}
+
+impl PipelineCancellation {
+    fn load(&self, ordering: Ordering) -> bool {
+        self.failed.load(ordering) || self.requested.load(ordering)
+    }
+
+    fn store(&self, value: bool, ordering: Ordering) {
+        self.failed.store(value, ordering);
+    }
 }
 
 struct ArchivePlan {
@@ -103,13 +129,14 @@ impl InputLimiter {
         }
     }
 
-    fn acquire(self: &Arc<Self>, cancelled: &AtomicBool) -> Option<InputPermit> {
+    fn acquire(self: &Arc<Self>, cancelled: &PipelineCancellation) -> Option<InputPermit> {
         let mut in_flight = self.state.lock().expect("input limiter poisoned");
         while *in_flight >= self.limit && !cancelled.load(Ordering::Acquire) {
             in_flight = self
                 .available
-                .wait(in_flight)
-                .expect("input limiter poisoned");
+                .wait_timeout(in_flight, std::time::Duration::from_millis(40))
+                .expect("input limiter poisoned")
+                .0;
         }
         if cancelled.load(Ordering::Acquire) {
             return None;
@@ -161,13 +188,14 @@ impl CompletedLimiter {
         }
     }
 
-    fn acquire(self: &Arc<Self>, cancelled: &AtomicBool) -> Option<CompletedPermit> {
+    fn acquire(self: &Arc<Self>, cancelled: &PipelineCancellation) -> Option<CompletedPermit> {
         let mut in_flight = self.state.lock().expect("completed limiter poisoned");
         while *in_flight >= self.limit && !cancelled.load(Ordering::Acquire) {
             in_flight = self
                 .available
-                .wait(in_flight)
-                .expect("completed limiter poisoned");
+                .wait_timeout(in_flight, std::time::Duration::from_millis(40))
+                .expect("completed limiter poisoned")
+                .0;
         }
         if cancelled.load(Ordering::Acquire) {
             return None;
@@ -200,6 +228,7 @@ impl Drop for CompletedPermit {
 }
 
 struct PipelineLimits {
+    requested: Arc<AtomicBool>,
     input: Arc<InputLimiter>,
     completed: Arc<CompletedLimiter>,
 }
@@ -234,6 +263,40 @@ pub fn process_archives<F>(
 where
     F: Fn(ProgressEvent) + Send + Sync,
 {
+    let result = process_archives_impl(
+        archive_paths,
+        config,
+        Arc::new(AtomicBool::new(false)),
+        on_progress,
+    );
+    (result.succeeded, result.skipped, result.failed)
+}
+
+/// GUI-only cooperative cancellation entry point, sharing the CLI processing path.
+/// Set `cancel` to true to stop scheduling and discard unfinished archives. The
+/// call returns only after every scoped reader, transform worker and writer joins.
+/// Completed outputs remain committed; owned work files are removed on return.
+pub fn process_archives_gui<F>(
+    archive_paths: &[PathBuf],
+    config: &OptimizeConfig,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> GuiJobResult
+where
+    F: Fn(ProgressEvent) + Send + Sync,
+{
+    process_archives_impl(archive_paths, config, cancel, on_progress)
+}
+
+fn process_archives_impl<F>(
+    archive_paths: &[PathBuf],
+    config: &OptimizeConfig,
+    cancel: Arc<AtomicBool>,
+    on_progress: F,
+) -> GuiJobResult
+where
+    F: Fn(ProgressEvent) + Send + Sync,
+{
     // Thread pool (0 = auto = half of logical CPUs, minimum 1).
     let effective_threads = if config.threads == 0 {
         (num_cpus() / 2).max(1)
@@ -258,6 +321,7 @@ where
     // archive and the ordered-output window is deliberately twice the active
     // input capacity.
     let pipeline_limits = Arc::new(PipelineLimits {
+        requested: Arc::clone(&cancel),
         input: Arc::new(InputLimiter::new(effective_threads.max(1))),
         completed: Arc::new(CompletedLimiter::new(
             effective_threads.saturating_mul(2).max(1),
@@ -279,6 +343,9 @@ where
                 scope.spawn(move || {
                     let mut outcomes = Vec::new();
                     loop {
+                        if pipeline_limits.requested.load(Ordering::Acquire) {
+                            break;
+                        }
                         let index = next_index.fetch_add(1, Ordering::Relaxed);
                         let Some((path, plan)) = archive_paths.get(index).zip(plans.get(index))
                         else {
@@ -316,6 +383,9 @@ where
                                         }
                                     }
                                     Ok(Ok(None)) => ArchiveOutcome::Skipped,
+                                    Ok(Err(_)) if cfg_cancelled(&pipeline_limits) => {
+                                        ArchiveOutcome::Cancelled
+                                    }
                                     Ok(Err(e)) => {
                                         cb(ProgressEvent::ZipError {
                                             path: path.display().to_string(),
@@ -347,7 +417,18 @@ where
             .flat_map(|handle| handle.join().unwrap_or_default())
             .collect();
         outcomes.sort_by_key(|(index, _)| *index);
-        outcomes.into_iter().map(|(_, outcome)| outcome).collect()
+        let mut by_index: BTreeMap<_, _> = outcomes.into_iter().collect();
+        (0..archive_paths.len())
+            .map(|index| {
+                by_index.remove(&index).unwrap_or_else(|| {
+                    if cancel.load(Ordering::Acquire) {
+                        ArchiveOutcome::Cancelled
+                    } else {
+                        ArchiveOutcome::Failed
+                    }
+                })
+            })
+            .collect()
     });
 
     let succeeded = outcomes
@@ -386,7 +467,22 @@ where
         total_output_bytes,
     });
 
-    (succeeded, skipped, failed)
+    let cancelled = archive_paths
+        .iter()
+        .zip(&outcomes)
+        .filter(|(_, outcome)| matches!(outcome, ArchiveOutcome::Cancelled))
+        .map(|(path, _)| path.clone())
+        .collect();
+    GuiJobResult {
+        succeeded,
+        skipped,
+        failed,
+        cancelled,
+    }
+}
+
+fn cfg_cancelled(limits: &PipelineLimits) -> bool {
+    limits.requested.load(Ordering::Acquire)
 }
 
 /// Backward-compatible ZIP-named entry point for existing library callers.
@@ -412,6 +508,9 @@ fn process_one_archive<F>(
 where
     F: Fn(ProgressEvent) + Send + Sync,
 {
+    if cfg_cancelled(pipeline_limits) {
+        anyhow::bail!("Cancelled by user");
+    }
     if let Some(error) = &plan.error {
         anyhow::bail!("{error}");
     }
@@ -433,6 +532,9 @@ where
         return Ok(None);
     }
 
+    if cfg_cancelled(pipeline_limits) {
+        anyhow::bail!("Cancelled by user");
+    }
     let (ownership, work_file) = WorkOwnership::create(&plan.output_path)?;
     let result = stream_archive_to_work_file(
         archive_path,
@@ -444,6 +546,9 @@ where
         pool,
     )
     .and_then(|()| {
+        if cfg_cancelled(pipeline_limits) {
+            anyhow::bail!("Cancelled by user");
+        }
         finalize_work_file(
             &ownership.work_path,
             &plan.output_path,
@@ -482,7 +587,10 @@ where
     let (work_sender, work_receiver) = std::sync::mpsc::sync_channel::<WorkItem>(input_capacity);
     let (result_sender, result_receiver) =
         std::sync::mpsc::sync_channel::<PipelineMessage>(completed_capacity);
-    let cancelled = Arc::new(AtomicBool::new(false));
+    let cancelled = Arc::new(PipelineCancellation {
+        failed: AtomicBool::new(false),
+        requested: Arc::clone(&pipeline_limits.requested),
+    });
     let archive_path_string = archive_path.display().to_string();
 
     std::thread::scope(|thread_scope| {
@@ -634,7 +742,7 @@ where
 fn send_cancellable<T>(
     sender: &std::sync::mpsc::SyncSender<T>,
     mut message: T,
-    cancelled: &AtomicBool,
+    cancelled: &PipelineCancellation,
 ) -> std::result::Result<(), T> {
     loop {
         if cancelled.load(Ordering::Acquire) {
@@ -708,13 +816,17 @@ where
 fn write_ordered_entries(
     receiver: std::sync::mpsc::Receiver<PipelineMessage>,
     mut writer: zip::ZipWriter<File>,
-    cancelled: &AtomicBool,
+    cancelled: &PipelineCancellation,
 ) -> Result<()> {
     let mut pending = BTreeMap::new();
     let mut next_index = 0;
     let mut producer_result = None;
 
     while let Ok(message) = receiver.recv() {
+        if cancelled.requested.load(Ordering::Acquire) {
+            pending.clear();
+            continue;
+        }
         match message {
             PipelineMessage::Entry(entry) => {
                 pending.insert(entry.index, entry);

@@ -4,19 +4,15 @@ import argparse
 from pathlib import Path
 from typing import Iterable
 
-from PIL import Image, ImageEnhance, ImageFilter
+from PIL import Image
 
 
 SIZES = (16, 24, 32, 48, 64, 128, 256)
 
 
 def render_size(src: Image.Image, size: int) -> Image.Image:
-    """Render one icon size while retaining alpha and tiny-size legibility."""
-    img = src.resize((size, size), Image.Resampling.LANCZOS)
-    if size <= 32:
-        img = ImageEnhance.Contrast(img).enhance(1.08)
-        img = img.filter(ImageFilter.UnsharpMask(radius=0.8, percent=130, threshold=2))
-    return img
+    """Resize directly from the source, preserving its colors and alpha."""
+    return src.resize((size, size), Image.Resampling.LANCZOS)
 
 
 def save_preview(renders: Iterable[Image.Image], out_path: Path) -> None:
@@ -28,7 +24,7 @@ def save_preview(renders: Iterable[Image.Image], out_path: Path) -> None:
     x = 0
     for item in items:
         y = (height - item.height) // 2
-        preview.paste(item, (x, y), item)
+        preview.paste(item, (x, y))
         x += item.width + gap
     preview.save(out_path)
 
@@ -53,7 +49,10 @@ def main() -> None:
     renders[-1].save(args.png_out)
 
     args.ico_out.parent.mkdir(parents=True, exist_ok=True)
-    renders[-1].save(args.ico_out, format="ICO", sizes=[(size, size) for size in SIZES])
+    renders[-1].save(
+        args.ico_out, format="ICO", sizes=[(size, size) for size in SIZES],
+        append_images=renders[:-1],
+    )
 
     args.preview_out.parent.mkdir(parents=True, exist_ok=True)
     save_preview(renders[:3], args.preview_out)

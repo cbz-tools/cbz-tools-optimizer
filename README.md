@@ -25,7 +25,7 @@ Extract the archive and run `cbz-opt.exe` or `cbz-opt-gui.exe` directly. No inst
 
 | | |
 |---|---|
-| 📦 **Storage savings** | Significantly reduce file size — real-world result: **9.0 GB → 647.6 MB (-93%)** in 1m 35s |
+| 📦 **Storage savings** | Significantly reduce file size — real-world result: **9.0 GB → 588.1 MB (-94%)** in 36s |
 | 🔄 **Format conversion** | Convert JPEG / PNG / WebP / AVIF / BMP / TIFF / static GIF in bulk; animated GIFs are converted to animated WebP |
 | ⚡ **Speed** | Parallel processing across archives and images via rayon, fast image resizing, and native JPEG/WebP codecs |
 | 🖥️ **Cross-platform** | Windows / Linux / macOS — CLI without an installer |
@@ -94,7 +94,7 @@ cbz-opt --output-format original input.cbz
 | `--preset` | `ipad` | Size preset (see table below) |
 | `-W`, `--max-width` | — | Maximum width in pixels (`--preset custom` only) |
 | `-H`, `--max-height` | — | Maximum height in pixels (`--preset custom` only) |
-| `-q`, `--quality` | 85 | Lossy quality (1–100) for JPEG output and animated WebP encoding; in the GUI the common quality slider is enabled only for JPEG or `original` without `--convert-only` |
+| `-q`, `--quality` | 85 | Lossy quality (1–100) for JPEG output and animated WebP encoding; in the GUI the common quality field is enabled only for JPEG or `original` without `--convert-only` |
 | `-s`, `--suffix` | `_new` | Output filename suffix |
 | `-o`, `--output-dir` | (same as input) | Output directory |
 | `-t`, `--threads` | 0 (auto) | Number of threads (0 = half of logical CPUs, minimum 1) |
@@ -161,21 +161,19 @@ EPUB input follows the spine reading order and includes page images referenced b
 
 ## GUI Usage
 
-1. Launch `cbz-opt-gui.exe`
-2. Drag and drop ZIP/CBZ/RAR/CBR/EPUB files or folders onto the window (or use **Add Files…** / **Add Folder…**)
-3. Configure options via the **⚙** button and click **▶ Start**
-4. A completion summary is shown next to the Start button when processing finishes
+1. Launch `cbz-opt-gui.exe` and use **+** to add tabs for different profiles. Right-click a tab for profile actions; each tab has its own queue and results.
+2. Open **Settings**, edit **General** or **Animated WebP**, then choose **Save**. **Cancel** discards edits; **Reset to defaults** resets the whole profile draft.
+3. Add ZIP, CBZ, RAR, CBR or EPUB files with **Add Files**, drag and drop, **Add Folder**, or Ctrl+V with paths.
+4. Run **All** visible files or switch the target to **Selected**. **Stop** requests cooperative cancellation; wait for the workers to finish before starting another job.
 
-| Ready | Done |
-|---|---|
-| ![GUI file list](docs/screenshots/gui-filelist.png) | ![GUI done](docs/screenshots/gui-done.png) |
+For filters, keyboard shortcuts, detailed setting rules, logs, history, and saved-settings migration, open **Help** from the application menu.
 
-**Notes:**
-- `cbz-opt.exe` is **not** required alongside the GUI — image processing is built in
-- Supports English / 中文 / 日本語 (language selector in the menu bar)
-- Settings are saved automatically to `cbz-opt-gui.toml` in the same folder
-- The GUI's quality slider is enabled for JPEG output, or `original` without Convert Only; animated WebP uses the common saved quality setting even when the slider is disabled
-- Animated GIF and animated WebP processing options are grouped in the animated WebP settings
+<table>
+  <tr>
+    <td><img src="https://raw.githubusercontent.com/cbz-tools/cbz-tools-optimizer/master/docs/images/ready.png" width="368" alt="Ready: two files pending" /></td>
+    <td><img src="https://raw.githubusercontent.com/cbz-tools/cbz-tools-optimizer/master/docs/images/done.png" width="368" alt="Done: two files completed" /></td>
+  </tr>
+</table>
 
 ---
 
@@ -183,7 +181,7 @@ EPUB input follows the spine reading order and includes page images referenced b
 
 **Prerequisites (Windows):** Requires the MSVC toolchain (`stable-x86_64-pc-windows-msvc`).  
 Install **"Desktop development with C++"** workload from Visual Studio 2022 (or Build Tools for Visual Studio).  
-The MSVC linker path is pre-configured in `.cargo/config.toml` — no Developer Command Prompt is required.
+Use the Visual Studio x64 Developer Command Prompt when the MSVC tools are not already available in your environment. `.cargo/config.toml` selects the native codec CMake toolchain file.
 
 ```bash
 # All crates

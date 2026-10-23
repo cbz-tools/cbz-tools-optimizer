@@ -1,7 +1,7 @@
 [package]
 name = "cbz-tools-optimizer-gui"
 version.workspace = true
-edition.workspace = true
+edition = "2024"
 authors.workspace = true
 license.workspace = true
 
@@ -11,34 +11,21 @@ path = "src/main.rs"
 
 [dependencies]
 cbz-tools-optimizer-core = { path = "../core", features = ["rar"] }
-anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
-log.workspace = true
-env_logger.workspace = true
-# GUI framework
-eframe = { version = "0.29", features = ["default"] }
-egui = "0.29"
-egui_extras = { version = "0.29", default-features = false }
-# Channel bridge between GUI and processing thread
-crossbeam-channel = "0.5"
-# Config persistence
-toml = "0.8"
-# File dialog
-rfd = "0.15"
-
-image = { version = "0.25", default-features = false, features = ["png"] }
-egui_material_icons = "0.1.0"
+gpui-kit = { version = "=0.7.3", features = ["gpui-fast"] }
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+toml = "1.1.8"
+uuid = { version = "1.28.0", features = ["v4", "serde"] }
+rfd = { version = "0.17.2", default-features = false }
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 
 # Windows: hide the console window
 [target.'cfg(windows)'.dependencies]
-winapi = { version = "0.3", features = ["winuser"] }
+clipboard-win = "5"
 
-# Windows: suppress console window in release builds
-[target.'cfg(windows)']
 [package.metadata.winres]
 FileDescription = "CBZ Optimizer"
 ProductName = "CBZ Optimizer"

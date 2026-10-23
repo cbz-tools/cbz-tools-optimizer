@@ -8,7 +8,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 authors = ["cbz-tools"]
 license = "MIT"
@@ -35,18 +35,19 @@ ravif = { version = "0.13", default-features = false }
 shiguredo_svt_av1 = "2026.1.0"
 # Shared codec for animated WebP, published on crates.io.
 webp-anim = "=0.1.1"
-zengif = "=0.7.3"
+# GIF input is decoded to RGBA and encoded by webp-anim; no GIF quantizer is used.
+zengif = { version = "=0.7.3", default-features = false, features = ["std"] }
 # Parallelism
 rayon = "1.10"
 # ZIP
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
+zip = { version = "2.2", default-features = false, features = ["deflate-flate2", "flate2"] }
+# Select zip's portable Deflate backend explicitly without enabling its unused Zopfli encoder.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 quick-xml = "0.39.2"
 # RAR input (UnRAR backend; enabled by the CLI and GUI crates)
 unrar = "0.5"
-unrar_sys = "0.5"
 # Error handling
 anyhow = "1.0"
-thiserror = "1.0"
 # Serialization (config persistence)
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
