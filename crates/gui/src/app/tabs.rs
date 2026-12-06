@@ -1,14 +1,13 @@
 use super::*;
 
 impl OptimizerApp {
-    pub(super) fn select_tab(&mut self, id: Uuid) {
+    pub(super) fn select_tab(&mut self, id: Uuid, cx: &mut Context<Self>) {
         if self.active_job.is_some() {
             return;
         }
         if self.tabs.iter().any(|tab| tab.profile.id == id) {
             if self.selected_tab_id != Some(id) {
-                self.queue_scroll
-                    .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+                self.queue_view.update(cx, |view, _| view.scroll_to_top());
             }
             self.selected_tab_id = Some(id);
             self.save_config();
@@ -23,8 +22,7 @@ impl OptimizerApp {
         let id = profile.id;
         self.tabs.push(TabState::new(profile, window, cx));
         self.selected_tab_id = Some(id);
-        self.queue_scroll
-            .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+        self.queue_view.update(cx, |view, _| view.scroll_to_top());
         self.tab_scroll.scroll_to_item(self.tabs.len() - 1);
         self.save_config();
         cx.notify();
@@ -49,8 +47,7 @@ impl OptimizerApp {
         self.tabs
             .insert(index + 1, TabState::new(profile, window, cx));
         self.selected_tab_id = Some(duplicate_id);
-        self.queue_scroll
-            .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+        self.queue_view.update(cx, |view, _| view.scroll_to_top());
         self.tab_scroll.scroll_to_item(index + 1);
         self.save_config();
         cx.notify();
@@ -148,9 +145,8 @@ impl OptimizerApp {
         self.tabs.remove(index);
         self.log_indices.remove(&id);
         self.completion_summaries.remove(&id);
-        self.row_height_caches.clear();
-        self.last_row_layout = None;
-        self.cached_rows = None;
+        self.queue_view
+            .update(cx, |view, _| view.clear_row_caches());
         self.histories.remove(&id);
         self.file_logs.retain(|(tab, _), _| *tab != id);
         if self.selected_tab_id == Some(id) {
@@ -158,8 +154,7 @@ impl OptimizerApp {
                 .tabs
                 .get(index.min(self.tabs.len().saturating_sub(1)))
                 .map(|tab| tab.profile.id);
-            self.queue_scroll
-                .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+            self.queue_view.update(cx, |view, _| view.scroll_to_top());
             if let Some(selected_index) = self.selected_index() {
                 self.tab_scroll.scroll_to_item(selected_index);
             }

@@ -100,6 +100,14 @@ pub fn tr(text: &str) -> String {
         (2, "Running") => "运行中",
         (1, "Completed") => "完了",
         (2, "Completed") => "完成",
+        (
+            1,
+            "Original images retained because static WebP encoding cannot exceed 16383 pixels on either axis: {count}",
+        ) => "静的 WebP エンコードは各軸 16383 ピクセルまでのため、元画像を保持した数: {count}",
+        (
+            2,
+            "Original images retained because static WebP encoding cannot exceed 16383 pixels on either axis: {count}",
+        ) => "静态 WebP 编码的任一轴不能超过 16383 像素，因此保留的原图数量：{count}",
         (1, "Skipped") => "スキップ",
         (2, "Skipped") => "已跳过",
         (1, "Error") => "エラー",

@@ -14,7 +14,7 @@ use files::PathDialogPurpose;
 
 use std::{
     cell::Cell,
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
     rc::Rc,
@@ -31,11 +31,10 @@ use crate::i18n::tr;
 use gpui_kit::assets::IconName as LucideIcon;
 use gpui_kit::{
     Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, PathPromptOptions, Pixels, Render, ScrollHandle, StatefulInteractiveElement,
-    Window,
+    MouseDownEvent, PathPromptOptions, Render, ScrollHandle, StatefulInteractiveElement, Window,
     base::{
         Disableable, Scrollbar, ScrollbarMode, SelectableText, TextSelection, TextSelectionHandle,
-        TextSelectionLayer, VirtualListScrollHandle, v_virtual_list,
+        TextSelectionLayer,
     },
     component::ActiveTheme,
     component::IndexPath,
@@ -316,8 +315,7 @@ impl TabState {
             };
             if changed {
                 if this.selected_id() == Some(filter_tab_id) {
-                    this.queue_scroll
-                        .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+                    this.queue_view.update(cx, |view, _| view.scroll_to_top());
                 }
                 cx.notify();
             }
@@ -357,41 +355,7 @@ struct ActiveJob {
 struct CompletionSummary {
     totals: Option<runner::JobTotals>,
     duration: Duration,
-}
-
-struct FileRow {
-    file_id: Uuid,
-    original_index: usize,
-    path: String,
-    tooltip_path: String,
-    status: String,
-    status_type: FileStatus,
-    running_progress: Option<Entity<queue::RunningProgress>>,
-    selected: bool,
-    log_enabled: bool,
-    height: Pixels,
-}
-
-#[derive(Clone, Debug, Hash, PartialEq, Eq)]
-struct RowMeasurementKey {
-    text_width_bits: u32,
-    font_size_bits: u32,
-    line_height_bits: u32,
-    scale_factor_bits: u32,
-    font_style: String,
-    line_clamp: Option<usize>,
-}
-
-struct RowHeightCache {
-    key: RowMeasurementKey,
-    heights: HashMap<Uuid, Pixels>,
-}
-
-struct LastRowLayout {
-    tab_id: Uuid,
-    key: RowMeasurementKey,
-    file_ids: Vec<Uuid>,
-    heights: Vec<Pixels>,
+    static_webp_dimension_limit_retained: usize,
 }
 
 pub struct OptimizerApp {
@@ -400,19 +364,13 @@ pub struct OptimizerApp {
     tabs: Vec<TabState>,
     selected_tab_id: Option<Uuid>,
     app_focus: FocusHandle,
-    queue_focus: FocusHandle,
-    queue_scroll: VirtualListScrollHandle,
-    row_height_caches: VecDeque<RowHeightCache>,
-    last_row_layout: Option<LastRowLayout>,
-    cached_rows: Option<queue::CachedRows>,
+    queue_view: Entity<queue::QueueView>,
     tab_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     tab_context_target: Rc<Cell<Option<Uuid>>>,
     status_filter_select: Entity<SelectState<SearchableVec<String>>>,
-    status_filter_select_options: Vec<String>,
-    status_filter_select_tab: Option<Uuid>,
-    status_filter_select_value: String,
     active_job: Option<ActiveJob>,
+    job_summary: Entity<progress::JobSummaryView>,
     receiver: Option<Arc<Mutex<Receiver<RunnerEvent>>>>,
     worker: Option<thread::JoinHandle<()>>,
     runner_task: Option<gpui_kit::Task<()>>,
@@ -487,6 +445,11 @@ impl OptimizerApp {
                 cx,
             )
         });
+        let queue_view = cx.new(queue::QueueView::new);
+        cx.subscribe(&queue_view, |this, _, event, cx| {
+            this.handle_queue_view_event(*event, cx);
+        })
+        .detach();
         cx.subscribe(
             &status_filter_select,
             |this, _, event: &SelectEvent<SearchableVec<String>>, cx| {
@@ -494,7 +457,7 @@ impl OptimizerApp {
                 let Some(tab_id) = this.selected_id() else {
                     return;
                 };
-                this.set_filter(tab_id, value.clone().filter(|value| value != "ALL"));
+                this.set_filter(tab_id, value.clone().filter(|value| value != "ALL"), cx);
                 cx.notify();
             },
         )
@@ -511,6 +474,7 @@ impl OptimizerApp {
             .unwrap_or_default();
         tab_scroll.scroll_to_item(initial_tab_index);
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("Tab name"));
+        let job_summary = cx.new(|_| progress::JobSummaryView::default());
         let log_selection = TextSelectionHandle::new("", cx);
         let help_selections = (0..1).map(|_| TextSelectionHandle::new("", cx)).collect();
         let mut histories = HashMap::new();
@@ -600,19 +564,13 @@ impl OptimizerApp {
             config_save_allowed,
             tabs,
             app_focus: cx.focus_handle(),
-            queue_focus: cx.focus_handle(),
-            queue_scroll: VirtualListScrollHandle::new(),
-            row_height_caches: VecDeque::new(),
-            last_row_layout: None,
-            cached_rows: None,
+            queue_view,
             tab_scroll,
             settings_scroll: ScrollHandle::new(),
             tab_context_target: Rc::new(Cell::new(None)),
             status_filter_select,
-            status_filter_select_options,
-            status_filter_select_tab: select_tab_id,
-            status_filter_select_value,
             active_job: None,
+            job_summary,
             receiver: None,
             worker: None,
             runner_task: None,
@@ -1023,11 +981,6 @@ fn format_log_entry(entry: &FileJobLog, index: usize, total: usize) -> String {
         text.push_str(&format!("Error: {error}\n"));
     }
     text
-}
-
-fn format_duration(duration: Duration) -> String {
-    let seconds = duration.as_secs();
-    format!("{}:{:02}", seconds / 60, seconds % 60)
 }
 
 fn open_external_url(url: &str) -> Result<(), String> {

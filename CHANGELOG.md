@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.3.1] - 2026-12-06
+
+### Changed
+
+- Updated GPUI Kit for the Windows GUI.
+- Replaced UnRAR with `rars` for RAR/CBR input.
+
 ## [0.3.0] - 2026-10-24
 
 ### Changed

@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
         mpsc::SyncSender,
     },
     time::Instant,
@@ -46,6 +46,7 @@ pub enum RunnerEvent {
         finished_at: String,
         stop_reason: Option<String>,
         totals: Option<JobTotals>,
+        static_webp_dimension_limit_retained: usize,
     },
 }
 
@@ -144,6 +145,7 @@ pub fn run_job(
             })
             .collect(),
     );
+    let retained_due_to_static_webp_dimension_limit = AtomicUsize::new(0);
     // A single Core invocation preserves archive parallelism, thread budgets,
     // output planning and global memory limits across the entire GUI job.
     let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -169,6 +171,15 @@ pub fn run_job(
                                 .push(zip_path.clone());
                         }
                     }
+                    return;
+                }
+                if let ProgressEvent::AllDone {
+                    static_webp_dimension_limit_retained,
+                    ..
+                } = &event
+                {
+                    retained_due_to_static_webp_dimension_limit
+                        .store(*static_webp_dimension_limit_retained, Ordering::Relaxed);
                     return;
                 }
                 let path = match &event {
@@ -269,5 +280,7 @@ pub fn run_job(
         finished_at: timestamp_now(),
         stop_reason: reason,
         totals,
+        static_webp_dimension_limit_retained: retained_due_to_static_webp_dimension_limit
+            .load(Ordering::Relaxed),
     });
 }

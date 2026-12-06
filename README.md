@@ -137,7 +137,7 @@ cbz-opt --output-format original input.cbz
 | RAR / CBR | CBZ |
 | EPUB image book | CBZ |
 
-EPUB input follows the spine reading order and includes page images referenced by its XHTML or SVG documents, with CSS image references used as a fallback. EPUB text, styling, fonts, and other non-page resources are not copied to the output. RAR/CBR input follows the same UnRAR-based handling as the companion viewer. Both RAR/CBR and EPUB produce a ZIP container with a `.cbz` extension.
+EPUB input follows the spine reading order and includes page images referenced by its XHTML or SVG documents, with CSS image references used as a fallback. EPUB text, styling, fonts, and other non-page resources are not copied to the output. RAR/CBR input uses the same pure Rust `rars` decoder as the companion viewer. Both RAR/CBR and EPUB produce a ZIP container with a `.cbz` extension.
 
 ### Images
 

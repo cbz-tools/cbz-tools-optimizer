@@ -353,6 +353,7 @@ fn main() -> Result<()> {
                     failed,
                     total_input_bytes,
                     total_output_bytes,
+                    static_webp_dimension_limit_retained,
                 } => {
                     let (_, _, elapsed) = *completion_cb.lock().unwrap();
                     eprintln!("{}", "-".repeat(60));
@@ -360,6 +361,12 @@ fn main() -> Result<()> {
                         "Done: {}/{} succeeded  {} skipped  {} failed",
                         succeeded, total_zips, skipped, failed
                     );
+                    if *static_webp_dimension_limit_retained > 0 {
+                        eprintln!(
+                            "Original images retained because static WebP encoding cannot exceed 16383 pixels on either axis: {}",
+                            static_webp_dimension_limit_retained
+                        );
+                    }
                     if *total_input_bytes > 0 {
                         let saved = total_input_bytes.saturating_sub(*total_output_bytes);
                         let pct = saved as f64 / *total_input_bytes as f64 * 100.0;

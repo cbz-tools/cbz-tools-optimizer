@@ -224,7 +224,7 @@ impl OptimizerApp {
             .on_click(move |index, _, app| {
                 if let Some(id) = tab_ids.get(*index).copied() {
                     let _ = selected_entity.update(app, |this, cx| {
-                        this.select_tab(id);
+                        this.select_tab(id, cx);
                         cx.notify();
                     });
                 }

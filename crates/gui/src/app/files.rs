@@ -149,9 +149,6 @@ impl OptimizerApp {
             if tab.files.len() != before {
                 self.completion_summaries.remove(&tab_id);
             }
-            self.row_height_caches.clear();
-            self.last_row_layout = None;
-            self.cached_rows = None;
         }
     }
 
@@ -164,9 +161,6 @@ impl OptimizerApp {
             self.file_logs
                 .retain(|(logged_tab, _), _| *logged_tab != tab_id);
             self.completion_summaries.remove(&tab_id);
-            self.row_height_caches.clear();
-            self.last_row_layout = None;
-            self.cached_rows = None;
         }
     }
 
@@ -187,14 +181,18 @@ impl OptimizerApp {
         }
     }
 
-    pub(super) fn set_filter(&mut self, tab_id: Uuid, filter: Option<String>) {
+    pub(super) fn set_filter(
+        &mut self,
+        tab_id: Uuid,
+        filter: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.profile.id == tab_id)
             && tab.status_filter != filter
         {
             tab.status_filter = filter;
             tab.selection.clear();
-            self.queue_scroll
-                .scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+            self.queue_view.update(cx, |view, _| view.scroll_to_top());
         }
     }
 }

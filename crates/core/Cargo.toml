@@ -4,12 +4,13 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [dependencies]
 image.workspace = true
 fast_image_resize.workspace = true
 turbojpeg.workspace = true
-webp.workspace = true
+libwebp-sys.workspace = true
 avif-serialize.workspace = true
 avif-parse.workspace = true
 ravif.workspace = true
@@ -21,8 +22,8 @@ zip.workspace = true
 # Feature-only dependency: zip/deflate-flate2 does not select a flate2 backend.
 flate2.workspace = true
 quick-xml.workspace = true
-# unrar supplies unrar_sys and its static native build transitively.
-unrar = { workspace = true, optional = true }
+# Pure Rust RAR reader; no bundled UnRAR C/C++ build.
+rars = { workspace = true, optional = true }
 anyhow.workspace = true
 serde.workspace = true
 log.workspace = true
@@ -30,4 +31,4 @@ clap = { version = "4", features = ["derive"], optional = true }
 
 [features]
 clap = ["dep:clap"]
-rar = ["dep:unrar"]
+rar = ["dep:rars"]

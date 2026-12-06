@@ -4,6 +4,7 @@ version.workspace = true
 edition = "2024"
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "cbz-opt-gui-core"
@@ -13,7 +14,7 @@ path = "src/main.rs"
 cbz-tools-optimizer-core = { path = "../core", features = ["rar"] }
 serde.workspace = true
 serde_json.workspace = true
-gpui-kit = { version = "=0.7.3", features = ["gpui-fast"] }
+gpui-kit = { version = "=0.12.0", features = ["gpui-fast"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
 toml = "1.1.8"
 uuid = { version = "1.28.0", features = ["v4", "serde"] }

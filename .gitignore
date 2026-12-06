@@ -3,5 +3,5 @@
 *.exe.pdb
 *.log
 
-# Local machine-specific cargo config (linker paths etc.)
-.cargo/config.toml
+# Repository Cargo configuration contains portable build settings. Keep per-machine
+# linker overrides in the user's Cargo home instead of this workspace.

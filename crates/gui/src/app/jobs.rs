@@ -129,6 +129,7 @@ impl OptimizerApp {
                         finished_at: timestamp_now(),
                         stop_reason: Some("Optimization worker ended unexpectedly.".into()),
                         totals: None,
+                        static_webp_dimension_limit_retained: 0,
                     });
                 }
                 let done = events
@@ -137,6 +138,9 @@ impl OptimizerApp {
                 let update = this.update(cx, |view, cx| {
                     let state_changed = !events.is_empty();
                     view.process_runner_events(events, cx);
+                    if state_changed {
+                        view.sync_queue_view(cx);
+                    }
                     for (path, done, total) in progress_updates {
                         if let Some(badge) = view
                             .active_job
@@ -160,6 +164,9 @@ impl OptimizerApp {
                         .map_or(0, |job| job.started.elapsed().as_secs());
                     if state_changed || second != elapsed_second {
                         elapsed_second = second;
+                        view.sync_job_summary(cx);
+                    }
+                    if done || (state_changed && view.log_dialog.is_some()) {
                         cx.notify();
                     }
                 });
@@ -223,6 +230,7 @@ impl OptimizerApp {
                     finished_at,
                     stop_reason,
                     totals,
+                    static_webp_dimension_limit_retained,
                 } => {
                     if let Some(worker) = self.worker.take() {
                         let _ = worker.join();
@@ -248,8 +256,14 @@ impl OptimizerApp {
                             }
                         }
                         self.save_job_log(tab_id, true);
-                        self.completion_summaries
-                            .insert(tab_id, CompletionSummary { totals, duration });
+                        self.completion_summaries.insert(
+                            tab_id,
+                            CompletionSummary {
+                                totals,
+                                duration,
+                                static_webp_dimension_limit_retained,
+                            },
+                        );
                         if aborted {
                             self.banner = stop_reason;
                         }

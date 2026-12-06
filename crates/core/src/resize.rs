@@ -11,6 +11,17 @@ use crate::animated_webp::{optimize_animated_webp, AnimatedWebpOutcome};
 use crate::gif::{decode_static_gif, optimize_animated_gif};
 use crate::{OptimizeConfig, OutputFormat, ResizeFilter};
 
+#[derive(Debug)]
+pub(crate) struct StaticWebpEncodeDimensionLimit;
+
+impl std::fmt::Display for StaticWebpEncodeDimensionLimit {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("static WebP encode failed: dimensions are outside libwebp limits")
+    }
+}
+
+impl std::error::Error for StaticWebpEncodeDimensionLimit {}
+
 /// Supported image extensions for input.
 /// AVIF decoding uses the native libdav1d library via `image/avif-native`.
 pub fn is_image(name: &str) -> bool {
@@ -220,10 +231,7 @@ fn decode_static_image(
         return decode_jpeg(data, config);
     }
     if entry_name.ends_with(".webp") {
-        let mut image = webp::Decoder::new(data)
-            .decode()
-            .map(|image| image.to_image())
-            .ok_or_else(|| anyhow::anyhow!("static WebP decode failed"))?;
+        let mut image = decode_static_webp(data)?;
         apply_input_orientation(&mut image, data);
         return Ok(image);
     }
@@ -531,25 +539,227 @@ fn encode_jpeg_turbo(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {
 }
 
 fn encode_webp_lossless(img: &DynamicImage) -> Result<Vec<u8>> {
-    let encoded = match img {
+    match img {
         DynamicImage::ImageRgb8(image) => {
-            webp::Encoder::from_rgb(image.as_raw(), image.width(), image.height()).encode_lossless()
+            encode_webp_lossless_pixels(image.as_raw(), image.width(), image.height(), false)
         }
         DynamicImage::ImageRgba8(image) => {
-            webp::Encoder::from_rgba(image.as_raw(), image.width(), image.height())
-                .encode_lossless()
+            encode_webp_lossless_pixels(image.as_raw(), image.width(), image.height(), true)
         }
         _ if img.color().has_alpha() => {
             let image = img.to_rgba8();
-            webp::Encoder::from_rgba(image.as_raw(), image.width(), image.height())
-                .encode_lossless()
+            encode_webp_lossless_pixels(image.as_raw(), image.width(), image.height(), true)
         }
         _ => {
             let image = img.to_rgb8();
-            webp::Encoder::from_rgb(image.as_raw(), image.width(), image.height()).encode_lossless()
+            encode_webp_lossless_pixels(image.as_raw(), image.width(), image.height(), false)
+        }
+    }
+}
+
+/// Decode one static WebP as RGB or RGBA, matching the former `webp` wrapper.
+fn decode_static_webp(data: &[u8]) -> Result<DynamicImage> {
+    use std::mem::MaybeUninit;
+
+    const WEBP_MAX_DECODE_DIMENSION: u32 = 16_384;
+
+    if data.is_empty() {
+        anyhow::bail!("static WebP decode failed: empty input");
+    }
+
+    let mut features = MaybeUninit::<libwebp_sys::WebPBitstreamFeatures>::uninit();
+    // SAFETY: `data` is a readable byte slice and the output pointer references
+    // uninitialized storage for the C API to fill on success.
+    let status =
+        unsafe { libwebp_sys::WebPGetFeatures(data.as_ptr(), data.len(), features.as_mut_ptr()) };
+    if status != libwebp_sys::VP8StatusCode::VP8_STATUS_OK {
+        anyhow::bail!("static WebP decode failed: invalid bitstream ({status:?})");
+    }
+    // SAFETY: WebPGetFeatures returned OK and initialized the feature structure.
+    let features = unsafe { features.assume_init() };
+    if features.has_animation != 0 {
+        anyhow::bail!("static WebP decode failed: animated input");
+    }
+
+    let width = u32::try_from(features.width)
+        .ok()
+        .filter(|width| *width > 0 && *width <= WEBP_MAX_DECODE_DIMENSION)
+        .ok_or_else(|| anyhow::anyhow!("static WebP decode failed: invalid width"))?;
+    let height = u32::try_from(features.height)
+        .ok()
+        .filter(|height| *height > 0 && *height <= WEBP_MAX_DECODE_DIMENSION)
+        .ok_or_else(|| anyhow::anyhow!("static WebP decode failed: invalid height"))?;
+    let has_alpha = features.has_alpha != 0;
+    let channels = if has_alpha { 4usize } else { 3usize };
+    let row_bytes = usize::try_from(width)?
+        .checked_mul(channels)
+        .ok_or_else(|| anyhow::anyhow!("static WebP decode failed: row size overflow"))?;
+    let output_len = row_bytes
+        .checked_mul(usize::try_from(height)?)
+        .ok_or_else(|| anyhow::anyhow!("static WebP decode failed: image size overflow"))?;
+    let output_stride = i32::try_from(row_bytes)
+        .map_err(|_| anyhow::anyhow!("static WebP decode failed: row stride is too large"))?;
+
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(output_len)
+        .map_err(|error| anyhow::anyhow!("static WebP decode allocation failed: {error}"))?;
+    pixels.resize(output_len, 0);
+    // SAFETY: `pixels` owns `output_len` writable bytes; stride and length were
+    // checked above, and `data` remains alive for the duration of the call.
+    let decoded = unsafe {
+        if has_alpha {
+            libwebp_sys::WebPDecodeRGBAInto(
+                data.as_ptr(),
+                data.len(),
+                pixels.as_mut_ptr(),
+                output_len,
+                output_stride,
+            )
+        } else {
+            libwebp_sys::WebPDecodeRGBInto(
+                data.as_ptr(),
+                data.len(),
+                pixels.as_mut_ptr(),
+                output_len,
+                output_stride,
+            )
         }
     };
-    Ok(encoded.to_vec())
+    if decoded.is_null() {
+        anyhow::bail!("static WebP decode failed: decoder rejected the image");
+    }
+
+    if has_alpha {
+        Ok(DynamicImage::ImageRgba8(
+            image::RgbaImage::from_raw(width, height, pixels)
+                .ok_or_else(|| anyhow::anyhow!("static WebP decode failed: invalid RGBA buffer"))?,
+        ))
+    } else {
+        Ok(DynamicImage::ImageRgb8(
+            image::RgbImage::from_raw(width, height, pixels)
+                .ok_or_else(|| anyhow::anyhow!("static WebP decode failed: invalid RGB buffer"))?,
+        ))
+    }
+}
+
+/// Mirror `webp::Encoder::encode_lossless`'s configuration while using the
+/// shared libwebp-sys 0.14.4 implementation used by animated WebP.
+fn encode_webp_lossless_pixels(
+    pixels: &[u8],
+    width: u32,
+    height: u32,
+    has_alpha: bool,
+) -> Result<Vec<u8>> {
+    let width_i32 = i32::try_from(width)
+        .map_err(|_| anyhow::anyhow!("static WebP encode failed: width is too large"))?;
+    let height_i32 = i32::try_from(height)
+        .map_err(|_| anyhow::anyhow!("static WebP encode failed: height is too large"))?;
+    if width == 0 || height == 0 {
+        anyhow::bail!("static WebP encode failed: dimensions are outside libwebp limits");
+    }
+    if width > libwebp_sys::WEBP_MAX_DIMENSION || height > libwebp_sys::WEBP_MAX_DIMENSION {
+        return Err(anyhow::Error::new(StaticWebpEncodeDimensionLimit));
+    }
+
+    let channels = if has_alpha { 4usize } else { 3usize };
+    let row_bytes = usize::try_from(width)?
+        .checked_mul(channels)
+        .ok_or_else(|| anyhow::anyhow!("static WebP encode failed: row size overflow"))?;
+    let required_len = row_bytes
+        .checked_mul(usize::try_from(height)?)
+        .ok_or_else(|| anyhow::anyhow!("static WebP encode failed: image size overflow"))?;
+    if pixels.len() != required_len {
+        anyhow::bail!("static WebP encode failed: pixel buffer length does not match dimensions");
+    }
+    let stride = i32::try_from(row_bytes)
+        .map_err(|_| anyhow::anyhow!("static WebP encode failed: row stride is too large"))?;
+
+    let mut config = libwebp_sys::WebPConfig::new()
+        .map_err(|_| anyhow::anyhow!("static WebP encode failed: config initialization failed"))?;
+    config.lossless = 1;
+    config.alpha_compression = 0;
+    // SAFETY: config is initialized by WebPConfig::new and remains live here.
+    if unsafe { libwebp_sys::WebPValidateConfig(&config) } == 0 {
+        anyhow::bail!("static WebP encode failed: invalid encoder configuration");
+    }
+
+    let picture = libwebp_sys::WebPPicture::new()
+        .map_err(|_| anyhow::anyhow!("static WebP encode failed: picture initialization failed"))?;
+    let mut picture = WebpPictureGuard(picture);
+    picture.0.use_argb = 1;
+    picture.0.width = width_i32;
+    picture.0.height = height_i32;
+    // SAFETY: `pixels` has exactly width * height * channels bytes and the
+    // stride is checked to fit the C API's signed integer parameter.
+    let imported = unsafe {
+        if has_alpha {
+            libwebp_sys::WebPPictureImportRGBA(&mut picture.0, pixels.as_ptr(), stride)
+        } else {
+            libwebp_sys::WebPPictureImportRGB(&mut picture.0, pixels.as_ptr(), stride)
+        }
+    };
+    if imported == 0 {
+        anyhow::bail!(
+            "static WebP encode failed while importing pixels: {:?}",
+            picture.0.error_code
+        );
+    }
+
+    let mut writer = WebpMemoryWriterGuard::new();
+    picture.0.writer = Some(libwebp_sys::WebPMemoryWrite);
+    picture.0.custom_ptr = (&mut writer.0 as *mut libwebp_sys::WebPMemoryWriter).cast();
+    // SAFETY: config is initialized and validated; picture owns imported pixels
+    // and its writer callback points to the live guarded WebPMemoryWriter.
+    let encoded = unsafe { libwebp_sys::WebPEncode(&config, &mut picture.0) };
+    if encoded == 0 {
+        anyhow::bail!("static WebP encode failed: {:?}", picture.0.error_code);
+    }
+    if writer.0.mem.is_null() || writer.0.size == 0 {
+        anyhow::bail!("static WebP encode failed: encoder returned an empty buffer");
+    }
+
+    let mut output = Vec::new();
+    output
+        .try_reserve_exact(writer.0.size)
+        .map_err(|error| anyhow::anyhow!("static WebP output allocation failed: {error}"))?;
+    // SAFETY: successful WebPEncode populated `mem` with `size` readable bytes;
+    // the memory writer guard keeps that allocation alive until after copying.
+    let encoded_bytes = unsafe { std::slice::from_raw_parts(writer.0.mem, writer.0.size) };
+    output.extend_from_slice(encoded_bytes);
+    Ok(output)
+}
+
+struct WebpPictureGuard(libwebp_sys::WebPPicture);
+
+impl Drop for WebpPictureGuard {
+    fn drop(&mut self) {
+        // SAFETY: this guard is only constructed from a successfully initialized picture.
+        unsafe { libwebp_sys::WebPPictureFree(&mut self.0) };
+    }
+}
+
+struct WebpMemoryWriterGuard(libwebp_sys::WebPMemoryWriter);
+
+impl WebpMemoryWriterGuard {
+    fn new() -> Self {
+        let mut writer = libwebp_sys::WebPMemoryWriter {
+            mem: std::ptr::null_mut(),
+            size: 0,
+            max_size: 0,
+            pad: [0],
+        };
+        // SAFETY: writer is valid writable storage for WebPMemoryWriterInit.
+        unsafe { libwebp_sys::WebPMemoryWriterInit(&mut writer) };
+        Self(writer)
+    }
+}
+
+impl Drop for WebpMemoryWriterGuard {
+    fn drop(&mut self) {
+        // SAFETY: this guard is initialized by WebPMemoryWriterInit and owns its buffer.
+        unsafe { libwebp_sys::WebPMemoryWriterClear(&mut self.0) };
+    }
 }
 
 /// Encode an 8-bit image as AVIF using SVT-AV1 for the color planes.

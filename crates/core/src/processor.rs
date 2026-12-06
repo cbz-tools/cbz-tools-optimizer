@@ -9,12 +9,16 @@ use anyhow::{Context, Result};
 use zip::write::SimpleFileOptions;
 
 use crate::archive::{archive_kind, archive_metadata, ArchiveEntry, ArchiveKind, ArchiveReader};
-use crate::resize::{is_image, resize_image_bytes};
+use crate::resize::{is_image, resize_image_bytes, StaticWebpEncodeDimensionLimit};
 use crate::{OptimizeConfig, OverwriteMode, ProgressEvent};
 
 /// Outcome of processing a single archive.
 enum ArchiveOutcome {
-    Done { input_bytes: u64, output_bytes: u64 },
+    Done {
+        input_bytes: u64,
+        output_bytes: u64,
+        static_webp_dimension_limit_retained: usize,
+    },
     Skipped,
     Failed,
     Cancelled,
@@ -243,6 +247,7 @@ struct WorkItem {
 struct ProcessedEntry {
     index: usize,
     entry: ArchiveEntry,
+    retained_due_to_static_webp_dimension_limit: bool,
     _completed_permit: CompletedPermit,
 }
 
@@ -368,7 +373,11 @@ where
                                     }));
 
                                 match result {
-                                    Ok(Ok(Some((out, input_bytes)))) => {
+                                    Ok(Ok(Some((
+                                        out,
+                                        input_bytes,
+                                        static_webp_dimension_limit_retained,
+                                    )))) => {
                                         let output_bytes =
                                             out.metadata().map(|m| m.len()).unwrap_or(0);
                                         cb(ProgressEvent::ZipDone {
@@ -376,10 +385,12 @@ where
                                             output_path: out.display().to_string(),
                                             input_bytes,
                                             output_bytes,
+                                            static_webp_dimension_limit_retained,
                                         });
                                         ArchiveOutcome::Done {
                                             input_bytes,
                                             output_bytes,
+                                            static_webp_dimension_limit_retained,
                                         }
                                     }
                                     Ok(Ok(None)) => ArchiveOutcome::Skipped,
@@ -457,6 +468,16 @@ where
             _ => 0,
         })
         .sum();
+    let static_webp_dimension_limit_retained: usize = outcomes
+        .iter()
+        .map(|outcome| match outcome {
+            ArchiveOutcome::Done {
+                static_webp_dimension_limit_retained,
+                ..
+            } => *static_webp_dimension_limit_retained,
+            _ => 0,
+        })
+        .sum();
 
     on_progress(ProgressEvent::AllDone {
         total_zips: outcomes.len(),
@@ -465,6 +486,7 @@ where
         failed,
         total_input_bytes,
         total_output_bytes,
+        static_webp_dimension_limit_retained,
     });
 
     let cancelled = archive_paths
@@ -504,7 +526,7 @@ fn process_one_archive<F>(
     on_progress: Arc<F>,
     pipeline_limits: &PipelineLimits,
     pool: &rayon::ThreadPool,
-) -> Result<Option<(PathBuf, u64)>>
+) -> Result<Option<(PathBuf, u64, usize)>>
 where
     F: Fn(ProgressEvent) + Send + Sync,
 {
@@ -545,7 +567,7 @@ where
         pipeline_limits,
         pool,
     )
-    .and_then(|()| {
+    .and_then(|static_webp_dimension_limit_retained| {
         if cfg_cancelled(pipeline_limits) {
             anyhow::bail!("Cancelled by user");
         }
@@ -553,11 +575,16 @@ where
             &ownership.work_path,
             &plan.output_path,
             &config.overwrite_mode,
-        )
+        )?;
+        Ok(static_webp_dimension_limit_retained)
     });
 
     match result {
-        Ok(()) => Ok(Some((plan.output_path.clone(), input_bytes))),
+        Ok(static_webp_dimension_limit_retained) => Ok(Some((
+            plan.output_path.clone(),
+            input_bytes,
+            static_webp_dimension_limit_retained,
+        ))),
         Err(error) => {
             // Drop removes only this invocation's work file. Stale files from
             // interrupted processes are never opened or reused.
@@ -575,7 +602,7 @@ fn stream_archive_to_work_file<F>(
     total_entries: usize,
     pipeline_limits: &PipelineLimits,
     pool: &rayon::ThreadPool,
-) -> Result<()>
+) -> Result<usize>
 where
     F: Fn(ProgressEvent) + Send + Sync,
 {
@@ -657,9 +684,11 @@ where
                                 &*on_progress,
                             )
                         });
+                        let (entry, retained_due_to_static_webp_dimension_limit) = processed;
                         let message = PipelineMessage::Entry(ProcessedEntry {
                             index,
-                            entry: processed,
+                            entry,
+                            retained_due_to_static_webp_dimension_limit,
                             _completed_permit: completed_permit,
                         });
                         if send_cancellable(&result_sender, message, &worker_cancelled).is_err() {
@@ -766,12 +795,12 @@ fn process_entry<F>(
     config: &OptimizeConfig,
     archive_path: &str,
     on_progress: &F,
-) -> ArchiveEntry
+) -> (ArchiveEntry, bool)
 where
     F: Fn(ProgressEvent) + Send + Sync,
 {
     if entry.is_directory {
-        return entry;
+        return (entry, false);
     }
 
     let ArchiveEntry {
@@ -780,7 +809,7 @@ where
         last_modified,
         ..
     } = entry;
-    let (out_data, out_name) = if is_image(&name) {
+    let (out_data, out_name, retained_due_to_static_webp_dimension_limit) = if is_image(&name) {
         match resize_image_bytes(&data, &name, config) {
             Ok((resized, ext)) => {
                 let output_name = if ext == ".gif" && name.to_lowercase().ends_with(".gif") {
@@ -788,15 +817,21 @@ where
                 } else {
                     replace_extension(&name, ext)
                 };
-                (resized, output_name)
+                (resized, output_name, false)
             }
             Err(e) => {
+                let retained_due_to_static_webp_dimension_limit =
+                    e.downcast_ref::<StaticWebpEncodeDimensionLimit>().is_some();
                 log::warn!("Resize failed for {name}: {e}");
-                (data, name.clone())
+                (
+                    data,
+                    name.clone(),
+                    retained_due_to_static_webp_dimension_limit,
+                )
             }
         }
     } else {
-        (data, name.clone())
+        (data, name.clone(), false)
     };
 
     on_progress(ProgressEvent::ImageDone {
@@ -805,22 +840,26 @@ where
         total: total_entries,
     });
 
-    ArchiveEntry {
-        name: out_name,
-        data: out_data,
-        is_directory: false,
-        last_modified,
-    }
+    (
+        ArchiveEntry {
+            name: out_name,
+            data: out_data,
+            is_directory: false,
+            last_modified,
+        },
+        retained_due_to_static_webp_dimension_limit,
+    )
 }
 
 fn write_ordered_entries(
     receiver: std::sync::mpsc::Receiver<PipelineMessage>,
     mut writer: zip::ZipWriter<File>,
     cancelled: &PipelineCancellation,
-) -> Result<()> {
+) -> Result<usize> {
     let mut pending = BTreeMap::new();
     let mut next_index = 0;
     let mut producer_result = None;
+    let mut retained_due_to_static_webp_dimension_limit = 0;
 
     while let Ok(message) = receiver.recv() {
         if cancelled.requested.load(Ordering::Acquire) {
@@ -831,7 +870,11 @@ fn write_ordered_entries(
             PipelineMessage::Entry(entry) => {
                 pending.insert(entry.index, entry);
                 while let Some(entry) = pending.remove(&next_index) {
+                    let retained = entry.retained_due_to_static_webp_dimension_limit;
                     write_entry(&mut writer, entry.entry)?;
+                    if retained {
+                        retained_due_to_static_webp_dimension_limit += 1;
+                    }
                     drop(entry._completed_permit);
                     next_index += 1;
                 }
@@ -852,7 +895,7 @@ fn write_ordered_entries(
     let finished_file = writer.finish()?;
     finished_file.sync_all()?;
     drop(finished_file);
-    Ok(())
+    Ok(retained_due_to_static_webp_dimension_limit)
 }
 
 fn write_entry(writer: &mut zip::ZipWriter<File>, entry: ArchiveEntry) -> Result<()> {

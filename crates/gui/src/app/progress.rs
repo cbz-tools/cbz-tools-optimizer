@@ -7,6 +7,157 @@ const EXECUTION_TOGGLE_BUTTON_WIDTH: f32 = 28.;
 const EXECUTION_CONTROL_WIDTH: f32 = EXECUTION_BUTTON_WIDTH + EXECUTION_TOGGLE_BUTTON_WIDTH;
 const EXECUTION_BUTTON_HEIGHT: f32 = 32.;
 
+#[derive(Default, PartialEq, Eq)]
+struct JobSummaryModel {
+    statuses: Vec<FileStatus>,
+    running: Option<RunningSummary>,
+    finished: Option<FinishedSummary>,
+}
+
+#[derive(PartialEq, Eq)]
+struct RunningSummary {
+    completed: usize,
+    total: usize,
+    elapsed_seconds: u64,
+}
+
+#[derive(PartialEq, Eq)]
+struct FinishedSummary {
+    totals: Option<(u64, u64)>,
+    duration_seconds: u64,
+    static_webp_dimension_limit_retained: usize,
+}
+
+#[derive(Default)]
+pub(super) struct JobSummaryView {
+    model: JobSummaryModel,
+}
+
+impl JobSummaryView {
+    fn set_model(&mut self, model: JobSummaryModel, cx: &mut Context<Self>) {
+        if self.model != model {
+            self.model = model;
+            cx.notify();
+        }
+    }
+}
+
+impl Render for JobSummaryView {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut progress_area = div()
+            .id("progress-summary-area")
+            .w_full()
+            .h(px(36.))
+            .min_w_0()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap_1();
+        let counts = JobResultCounts::from_statuses(self.model.statuses.iter().copied());
+        let mut parts = counts.display_parts();
+        for (label, status) in [("Run", FileStatus::Running), ("Wait", FileStatus::Pending)] {
+            let count = self
+                .model
+                .statuses
+                .iter()
+                .filter(|&&value| value == status)
+                .count();
+            if count > 0 {
+                parts.push(format!("{label}: {count}"));
+            }
+        }
+        if let Some(job) = &self.model.running {
+            let percent = job
+                .completed
+                .saturating_mul(100)
+                .checked_div(job.total)
+                .unwrap_or_default();
+            parts.push(format!("{}/{} ({}%)", job.completed, job.total, percent));
+            parts.push(format!(
+                "Elapsed: {}:{:02}",
+                job.elapsed_seconds / 60,
+                job.elapsed_seconds % 60
+            ));
+        } else if let Some(summary) = &self.model.finished {
+            if let Some((input_bytes, output_bytes)) =
+                summary.totals.filter(|(input, _)| *input > 0)
+            {
+                let input = cbz_tools_optimizer_core::format_size(input_bytes);
+                let output = cbz_tools_optimizer_core::format_size(output_bytes);
+                if output_bytes <= input_bytes {
+                    let percent = (input_bytes - output_bytes) as f64 / input_bytes as f64 * 100.0;
+                    parts.push(format!("Saved: {input} → {output} (-{percent:.0}%)"));
+                } else {
+                    let percent = (output_bytes - input_bytes) as f64 / input_bytes as f64 * 100.0;
+                    parts.push(format!(
+                        "Size increased: {input} → {output} (+{percent:.0}%)"
+                    ));
+                }
+            }
+            parts.push(cbz_tools_optimizer_core::format_elapsed(
+                summary.duration_seconds,
+            ));
+        }
+        let text = parts.join(" | ");
+        let tooltip = text.clone();
+        progress_area = progress_area.child(
+            div()
+                .id("progress-summary-scroll")
+                .w_full()
+                .min_w_0()
+                .overflow_x_scroll()
+                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                .child(div().whitespace_nowrap().text_sm().child(text)),
+        );
+        if let Some(count) = self
+            .model
+            .finished
+            .as_ref()
+            .map(|summary| summary.static_webp_dimension_limit_retained)
+            .filter(|count| *count > 0)
+        {
+            let warning = tr(
+                "Original images retained because static WebP encoding cannot exceed 16383 pixels on either axis: {count}",
+            )
+            .replace("{count}", &count.to_string());
+            let tooltip = warning.clone();
+            progress_area = progress_area.child(
+                div()
+                    .id("progress-webp-dimension-limit-warning")
+                    .w_full()
+                    .min_w_0()
+                    .overflow_x_scroll()
+                    .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
+                    .child(div().whitespace_nowrap().text_sm().child(warning)),
+            );
+        }
+        if let Some(job) = &self.model.running {
+            let fraction = if job.total == 0 {
+                0.0
+            } else {
+                job.completed as f32 / job.total as f32
+            };
+            progress_area = progress_area.child(
+                div()
+                    .w_full()
+                    .h(px(8.))
+                    .flex_shrink_0()
+                    .rounded_full()
+                    .bg(cx.theme().muted)
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(fraction))
+                            .rounded_full()
+                            .bg(cx.theme().primary),
+                    ),
+            );
+        }
+        progress_area
+    }
+}
+
 struct ExecutionActionState {
     display_id: Option<Uuid>,
     visible_count: usize,
@@ -17,11 +168,49 @@ struct ExecutionActionState {
     stopping: bool,
 }
 impl OptimizerApp {
+    pub(super) fn sync_job_summary(&self, cx: &mut Context<Self>) {
+        let model = self
+            .selected_index()
+            .map(|index| {
+                let tab = &self.tabs[index];
+                let tab_id = tab.profile.id;
+                let job = self.active_job.as_ref().filter(|job| job.tab_id == tab_id);
+                let finished = self.completion_summaries.get(&tab_id);
+                let statuses = if job.is_some() || finished.is_some() {
+                    self.latest_log(tab_id)
+                        .map(|log| log.files.iter().map(|file| file.status).collect())
+                        .unwrap_or_default()
+                } else {
+                    tab.files.iter().map(|file| file.status).collect()
+                };
+                JobSummaryModel {
+                    statuses,
+                    running: job.map(|job| RunningSummary {
+                        completed: job.completed,
+                        total: job.total,
+                        elapsed_seconds: job.started.elapsed().as_secs(),
+                    }),
+                    finished: finished.map(|summary| FinishedSummary {
+                        totals: summary
+                            .totals
+                            .map(|totals| (totals.input_bytes, totals.output_bytes)),
+                        duration_seconds: summary.duration.as_secs(),
+                        static_webp_dimension_limit_retained: summary
+                            .static_webp_dimension_limit_retained,
+                    }),
+                }
+            })
+            .unwrap_or_default();
+        self.job_summary
+            .update(cx, |view, cx| view.set_model(model, cx));
+    }
+
     pub(super) fn render_progress(
         &mut self,
         _window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        self.sync_job_summary(cx);
         let selected_id = self.selected_id();
         let selected_index = self.selected_index();
         let can_modify = self.active_job.is_none();
@@ -55,7 +244,7 @@ impl OptimizerApp {
             .flex_col()
             .gap_2()
             .flex_shrink_0()
-            .child(self.render_progress_summary(selected_index, cx));
+            .child(self.job_summary.clone().into_any_element());
         let file_actions =
             self.render_file_actions(can_modify, selected_id, has_selected_files, total_files, cx);
         let execution_actions = self.render_execution_actions(
@@ -84,114 +273,6 @@ impl OptimizerApp {
                 .child(execution_actions),
         );
         panel.into_any_element()
-    }
-
-    fn render_progress_summary(
-        &self,
-        selected_index: Option<usize>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let mut progress_area = div()
-            .id("progress-summary-area")
-            .w_full()
-            .h(px(36.))
-            .min_w_0()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap_1();
-        let Some(index) = selected_index else {
-            return progress_area.into_any_element();
-        };
-        let tab = &self.tabs[index];
-        let tab_id = tab.profile.id;
-        let job = self.active_job.as_ref().filter(|job| job.tab_id == tab_id);
-        let summary = self.completion_summaries.get(&tab_id);
-        // Counts and sizes describe the same job whenever its result is displayed.
-        let statuses: Vec<_> = if job.is_some() || summary.is_some() {
-            self.latest_log(tab_id)
-                .map(|log| log.files.iter().map(|f| f.status).collect())
-                .unwrap_or_default()
-        } else {
-            tab.files.iter().map(|file| file.status).collect()
-        };
-        let counts = JobResultCounts::from_statuses(statuses.iter().copied());
-        let mut parts = counts.display_parts();
-        for (label, status) in [("Run", FileStatus::Running), ("Wait", FileStatus::Pending)] {
-            let count = statuses.iter().filter(|&&value| value == status).count();
-            if count > 0 {
-                parts.push(format!("{label}: {count}"));
-            }
-        }
-        if let Some(job) = job {
-            let percent = job
-                .completed
-                .saturating_mul(100)
-                .checked_div(job.total)
-                .unwrap_or_default();
-            parts.push(format!("{}/{} ({}%)", job.completed, job.total, percent));
-            parts.push(format!(
-                "Elapsed: {}",
-                format_duration(job.started.elapsed())
-            ));
-        } else if let Some(summary) = summary {
-            if let Some(totals) = summary.totals.filter(|totals| totals.input_bytes > 0) {
-                let input = cbz_tools_optimizer_core::format_size(totals.input_bytes);
-                let output = cbz_tools_optimizer_core::format_size(totals.output_bytes);
-                if totals.output_bytes <= totals.input_bytes {
-                    let percent = (totals.input_bytes - totals.output_bytes) as f64
-                        / totals.input_bytes as f64
-                        * 100.0;
-                    parts.push(format!("Saved: {input} → {output} (-{percent:.0}%)"));
-                } else {
-                    let percent = (totals.output_bytes - totals.input_bytes) as f64
-                        / totals.input_bytes as f64
-                        * 100.0;
-                    parts.push(format!(
-                        "Size increased: {input} → {output} (+{percent:.0}%)"
-                    ));
-                }
-            }
-            parts.push(cbz_tools_optimizer_core::format_elapsed(
-                summary.duration.as_secs(),
-            ));
-        }
-        let text = parts.join(" | ");
-        let tooltip = text.clone();
-        // Scrolling and a full-text tooltip keep narrow layouts readable.
-        progress_area = progress_area.child(
-            div()
-                .id("progress-summary-scroll")
-                .w_full()
-                .min_w_0()
-                .overflow_x_scroll()
-                .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
-                .child(div().whitespace_nowrap().text_sm().child(text)),
-        );
-        if let Some(job) = job {
-            let fraction = if job.total == 0 {
-                0.0
-            } else {
-                job.completed as f32 / job.total as f32
-            };
-            progress_area = progress_area.child(
-                div()
-                    .w_full()
-                    .h(px(8.))
-                    .flex_shrink_0()
-                    .rounded_full()
-                    .bg(cx.theme().muted)
-                    .child(
-                        div()
-                            .h_full()
-                            .w(relative(fraction))
-                            .rounded_full()
-                            .bg(cx.theme().primary),
-                    ),
-            );
-        }
-        progress_area.into_any_element()
     }
 
     fn render_file_actions(

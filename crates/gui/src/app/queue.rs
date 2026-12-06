@@ -1,94 +1,176 @@
 use super::*;
-use gpui_kit::AnyElement;
+use std::collections::{HashMap, VecDeque};
+
+use gpui_kit::base::{Scrollbar, ScrollbarMode, VirtualListScrollHandle, v_virtual_list};
+use gpui_kit::{AnyElement, EventEmitter, MouseButton, MouseDownEvent, Pixels};
 
 const STATUS_FILTER_MENU_WIDTH: f32 = 160.;
 
-pub(super) struct CachedRows {
-    tab_id: Uuid,
-    revision: u64,
-    selection_revision: u64,
-    filter: String,
-    status_filter: Option<String>,
-    language: String,
-    key: RowMeasurementKey,
-    list_width: Pixels,
-    rows: Rc<Vec<FileRow>>,
-    sizes: Rc<Vec<gpui_kit::Size<Pixels>>>,
-    status_options: Vec<String>,
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct QueueSourceKey {
+    pub(super) tab_id: Option<Uuid>,
+    pub(super) revision: u64,
+    pub(super) selection_revision: u64,
+    pub(super) filter: String,
+    pub(super) status_filter: Option<String>,
+    pub(super) language: String,
+    pub(super) locked: bool,
 }
 
-fn measurement_key(text_width: Pixels, window: &Window) -> RowMeasurementKey {
-    let text_style = window.text_style();
-    RowMeasurementKey {
-        text_width_bits: text_width.as_f32().to_bits(),
-        font_size_bits: text_style
-            .font_size
-            .to_pixels(window.rem_size())
-            .as_f32()
-            .to_bits(),
-        line_height_bits: window.line_height().as_f32().to_bits(),
-        scale_factor_bits: window.scale_factor().to_bits(),
-        font_style: format!("{:?};{:?}", text_style.font(), text_style.white_space),
-        line_clamp: text_style.line_clamp,
+#[derive(Clone)]
+pub(super) struct FileRow {
+    pub(super) file_id: Uuid,
+    pub(super) path: String,
+    pub(super) tooltip_path: String,
+    pub(super) status: String,
+    pub(super) status_type: FileStatus,
+    pub(super) running_progress: Option<Entity<RunningProgress>>,
+    pub(super) selected: bool,
+    pub(super) log_enabled: bool,
+    height: Pixels,
+}
+
+#[derive(Clone)]
+pub(super) struct QueueModel {
+    pub(super) key: QueueSourceKey,
+    pub(super) total: usize,
+    pub(super) rows: Vec<FileRow>,
+    pub(super) file_filter: Option<Entity<InputState>>,
+    pub(super) file_filter_disabled: bool,
+    pub(super) status_options: Vec<String>,
+    pub(super) status_select: Entity<SelectState<SearchableVec<String>>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum QueueViewEvent {
+    ViewClicked {
+        tab_id: Uuid,
+    },
+    FileClicked {
+        tab_id: Uuid,
+        file_id: Uuid,
+        control: bool,
+        shift: bool,
+    },
+    OpenFileLog {
+        tab_id: Uuid,
+        file_id: Uuid,
+    },
+}
+
+pub(super) struct QueueView {
+    model: Option<QueueModel>,
+    focus: FocusHandle,
+    scroll: VirtualListScrollHandle,
+    row_height_caches: VecDeque<RowHeightCache>,
+    last_row_layout: Option<LastRowLayout>,
+    cached_rows: Option<CachedRows>,
+    status_filter_select_options: Vec<String>,
+    status_filter_select_tab: Option<Uuid>,
+    status_filter_select_value: String,
+}
+
+impl QueueView {
+    pub(super) fn new(cx: &mut Context<Self>) -> Self {
+        Self {
+            model: None,
+            focus: cx.focus_handle(),
+            scroll: VirtualListScrollHandle::new(),
+            row_height_caches: VecDeque::new(),
+            last_row_layout: None,
+            cached_rows: None,
+            status_filter_select_options: Vec::new(),
+            status_filter_select_tab: None,
+            status_filter_select_value: String::new(),
+        }
     }
-}
 
-impl OptimizerApp {
-    pub(super) fn render_queue(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let selected_index = self.selected_index();
-        let selected_id = selected_index.map(|index| self.tabs[index].profile.id);
-        let total = selected_index.map_or(0, |index| self.tabs[index].files.len());
-        let file_filter_field = self.render_file_filter(selected_index, cx);
+    pub(super) fn has_key(&self, key: &QueueSourceKey) -> bool {
+        self.model.as_ref().is_some_and(|model| &model.key == key)
+    }
+
+    pub(super) fn set_model(&mut self, model: QueueModel, cx: &mut Context<Self>) {
+        if self.has_key(&model.key) {
+            return;
+        }
+        self.model = Some(model);
+        self.cached_rows = None;
+        cx.notify();
+    }
+
+    pub(super) fn scroll_to_top(&mut self) {
+        self.scroll.scroll_to_item(0, gpui_kit::ScrollStrategy::Top);
+    }
+
+    pub(super) fn scroll_to_item(&mut self, index: usize) {
+        self.scroll
+            .scroll_to_item(index, gpui_kit::ScrollStrategy::Nearest);
+    }
+
+    pub(super) fn clear_row_caches(&mut self) {
+        self.row_height_caches.clear();
+        self.last_row_layout = None;
+        self.cached_rows = None;
+    }
+
+    fn render_queue(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let Some(source_key) = self.model.as_ref().map(|model| model.key.clone()) else {
+            return div().id("queue").flex_1().min_h_0().into_any_element();
+        };
         let list_width = queue_list_width(window);
         let text_width = file_name_column_width(list_width, window);
-        let list_tab_id = selected_id.unwrap_or_default();
         let key = measurement_key(text_width, window);
         let reusable = self.cached_rows.as_ref().is_some_and(|cache| {
-            selected_index.is_some_and(|i| {
-                let tab = &self.tabs[i];
-                cache.tab_id == list_tab_id
-                    && cache.revision == tab.revision
-                    && cache.selection_revision == tab.selection.revision
-                    && cache.filter == tab.file_filter_text
-                    && cache.status_filter == tab.status_filter
-                    && cache.language == self.config.lang
-                    && cache.key == key
-                    && cache.list_width == list_width
-            })
+            cache.key == source_key && cache.measurement == key && cache.list_width == list_width
         });
         if !reusable {
-            let rows = self.build_visible_rows(selected_index);
-            let rows = self.measure_visible_rows(rows, list_tab_id, text_width, window);
+            let rows = self
+                .model
+                .as_ref()
+                .expect("queue model exists")
+                .rows
+                .clone();
+            let rows = self.measure_visible_rows(
+                rows,
+                source_key.tab_id.unwrap_or_default(),
+                text_width,
+                window,
+            );
             let sizes = Rc::new(
                 rows.iter()
                     .map(|row| size(list_width, row.height))
                     .collect(),
             );
             self.cached_rows = Some(CachedRows {
-                tab_id: list_tab_id,
-                revision: selected_index.map_or(0, |i| self.tabs[i].revision),
-                selection_revision: selected_index.map_or(0, |i| self.tabs[i].selection.revision),
-                filter: selected_index
-                    .map_or_else(String::new, |i| self.tabs[i].file_filter_text.clone()),
-                status_filter: selected_index.and_then(|i| self.tabs[i].status_filter.clone()),
-                language: self.config.lang.clone(),
-                key,
+                key: source_key,
+                measurement: key,
                 list_width,
                 rows: Rc::new(rows),
                 sizes,
-                status_options: status_select_options(selected_index.map(|i| &self.tabs[i])),
             });
         }
-        let cache = self.cached_rows.as_ref().expect("queue rows cached");
-        let rows = Rc::clone(&cache.rows);
-        let sizes = Rc::clone(&cache.sizes);
+
+        let model = self.model.as_ref().expect("queue model exists");
+        let rows = Rc::clone(&self.cached_rows.as_ref().expect("queue rows cached").rows);
+        let sizes = Rc::clone(&self.cached_rows.as_ref().expect("queue sizes cached").sizes);
         let shown = rows.len();
-        let status_filter_field =
-            self.render_status_filter(selected_index, selected_id, window, cx);
+        let total = model.total;
+        let list_tab_id = model.key.tab_id.unwrap_or_default();
+        let file_filter = model.file_filter.clone();
+        let file_filter_text = model.key.filter.clone();
+        let file_filter_disabled = model.file_filter_disabled;
+        let status_options = model.status_options.clone();
+        let status_filter_select = model.status_select.clone();
+        let status_filter = model.key.status_filter.clone();
+        let status_filter_field = self.render_status_filter(
+            status_filter_select,
+            status_filter,
+            status_options,
+            window,
+            cx,
+        );
+        let file_filter_field =
+            render_file_filter(file_filter, file_filter_text, file_filter_disabled, cx);
         let list = self.render_file_list(rows, sizes, list_tab_id, cx);
 
         let mut queue = div()
@@ -98,38 +180,35 @@ impl OptimizerApp {
             .gap_2()
             .flex_1()
             .min_h_0();
-        if let Some(header) =
-            self.render_queue_header(total, file_filter_field, status_filter_field, cx)
+        if let Some(header) = render_queue_header(total, file_filter_field, status_filter_field, cx)
         {
             queue = queue.child(header);
         }
-        queue.child(self.render_queue_viewport(list, shown, total, list_tab_id, cx))
+        queue
+            .child(self.render_queue_viewport(list, shown, total, list_tab_id, cx))
+            .into_any_element()
     }
 
     fn render_status_filter(
         &mut self,
-        selected_index: Option<usize>,
-        selected_id: Option<Uuid>,
+        select: Entity<SelectState<SearchableVec<String>>>,
+        filter: Option<String>,
+        select_options: Vec<String>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let filter = selected_index.and_then(|index| self.tabs[index].status_filter.clone());
-        let select_options = self
-            .cached_rows
-            .as_ref()
-            .map(|cache| cache.status_options.clone())
-            .unwrap_or_else(|| vec!["ALL".into()]);
         let select_value = filter.clone().unwrap_or_else(|| "ALL".to_owned());
+        let selected_tab = self.model.as_ref().and_then(|model| model.key.tab_id);
         if self.status_filter_select_options != select_options
-            || self.status_filter_select_tab != selected_id
+            || self.status_filter_select_tab != selected_tab
             || self.status_filter_select_value != select_value
         {
-            self.status_filter_select.update(cx, |state, cx| {
+            select.update(cx, |state, cx| {
                 state.set_items(SearchableVec::new(select_options.clone()), window, cx);
                 state.set_selected_value(&select_value, window, cx);
             });
             self.status_filter_select_options = select_options;
-            self.status_filter_select_tab = selected_id;
+            self.status_filter_select_tab = selected_tab;
             self.status_filter_select_value = select_value;
         }
 
@@ -162,7 +241,7 @@ impl OptimizerApp {
             .bg(background)
             .tooltip(move |window, cx| Tooltip::new(tooltip.clone()).build(window, cx))
             .child(
-                Select::new(&self.status_filter_select)
+                Select::new(&select)
                     .id("status-filter")
                     .w_full()
                     .h(px(28.))
@@ -170,84 +249,6 @@ impl OptimizerApp {
                     .accessibility_label("Filter by status"),
             )
             .into_any_element()
-    }
-
-    fn render_file_filter(
-        &self,
-        selected_index: Option<usize>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(index) = selected_index else {
-            return div().flex_1().min_w(px(0.)).into_any_element();
-        };
-        let tab = &self.tabs[index];
-        let background = if tab.file_filter_text.is_empty() {
-            cx.theme().background
-        } else {
-            cx.theme().primary.opacity(0.12)
-        };
-        let border = if tab.file_filter_text.is_empty() {
-            cx.theme().input
-        } else {
-            cx.theme().primary.opacity(0.55)
-        };
-        div()
-            .id("file-filter-field")
-            .flex()
-            .flex_1()
-            .min_w(px(0.))
-            .h(px(28.))
-            .items_center()
-            .px_2()
-            .rounded_sm()
-            .border_1()
-            .border_color(border)
-            .bg(background)
-            .child(
-                Input::new(&tab.file_filter)
-                    .id("file-filter")
-                    .aria_label("Filter files")
-                    .appearance(false)
-                    .focus_bordered(false)
-                    .disabled(self.active_job.is_some())
-                    .flex_1()
-                    .min_w(px(0.)),
-            )
-            .into_any_element()
-    }
-
-    fn build_visible_rows(&self, selected_index: Option<usize>) -> Vec<FileRow> {
-        let Some(index) = selected_index else {
-            return Vec::new();
-        };
-        let tab = &self.tabs[index];
-        let tab_id = tab.profile.id;
-        tab.visible_indices()
-            .into_iter()
-            .map(|original_index| {
-                let file = &tab.files[original_index];
-                FileRow {
-                    file_id: file.id,
-                    original_index,
-                    path: display_file_name(&file.path),
-                    tooltip_path: validation::display_path(&file.path),
-                    status: file_status_text(file),
-                    status_type: file.status,
-                    running_progress: self
-                        .active_job
-                        .as_ref()
-                        .filter(|job| job.tab_id == tab_id && file.status == FileStatus::Running)
-                        .and_then(|job| {
-                            job.running_progress
-                                .get(file.path.to_string_lossy().as_ref())
-                        })
-                        .cloned(),
-                    selected: tab.selection.selected.contains(&file.id),
-                    log_enabled: self.has_file_log(tab_id, file.id),
-                    height: px(36.),
-                }
-            })
-            .collect()
     }
 
     fn measure_visible_rows(
@@ -266,7 +267,7 @@ impl OptimizerApp {
             if layout.tab_id != tab_id || layout.file_ids != file_ids || layout.key == key {
                 return None;
             }
-            let content_position = (-self.queue_scroll.offset().y).max(px(0.));
+            let content_position = (-self.scroll.offset().y).max(px(0.));
             let mut row_top = px(0.);
             layout
                 .heights
@@ -323,7 +324,7 @@ impl OptimizerApp {
                 .copied()
                 .fold(px(0.), |total, height| total + height);
             let offset_in_row = offset_in_row.min((*anchor_height - px(1.)).max(px(0.)));
-            self.queue_scroll
+            self.scroll
                 .set_offset(gpui_kit::point(px(0.), -(prefix + offset_in_row)));
         }
         self.last_row_layout = Some(LastRowLayout {
@@ -354,73 +355,8 @@ impl OptimizerApp {
                     .collect::<Vec<_>>()
             },
         )
-        .track_scroll(&self.queue_scroll)
+        .track_scroll(&self.scroll)
         .into_any_element()
-    }
-
-    fn render_queue_header(
-        &self,
-        total: usize,
-        file_filter_field: AnyElement,
-        status_filter_field: AnyElement,
-        cx: &mut Context<Self>,
-    ) -> Option<AnyElement> {
-        if total == 0 {
-            return None;
-        }
-        Some(
-            div()
-                .id("queue-header")
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap_1()
-                .py_1()
-                .pl_2()
-                .pr_0()
-                .bg(cx.theme().muted)
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(20.))
-                        .flex()
-                        .items_center()
-                        .child(div().flex_1().min_w(px(0.)).mr_3().child(tr("File")))
-                        .child(
-                            div()
-                                .w(px(FILE_STATUS_COLUMN_WIDTH))
-                                .flex_shrink_0()
-                                .mr_3()
-                                .child(tr("Status")),
-                        )
-                        .child(
-                            div()
-                                .w(px(FILE_LOG_COLUMN_WIDTH))
-                                .flex_shrink_0()
-                                .mr_2()
-                                .child(tr("Log")),
-                        )
-                        .child(div().w(px(QUEUE_SCROLLBAR_GUTTER_WIDTH)).flex_shrink_0()),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(28.))
-                        .flex()
-                        .items_center()
-                        .child(div().flex_1().min_w(px(0.)).mr_3().child(file_filter_field))
-                        .child(
-                            div()
-                                .w(px(FILE_STATUS_COLUMN_WIDTH))
-                                .flex_shrink_0()
-                                .mr_3()
-                                .child(status_filter_field),
-                        )
-                        .child(div().w(px(FILE_LOG_COLUMN_WIDTH)).flex_shrink_0().mr_2())
-                        .child(div().w(px(QUEUE_SCROLLBAR_GUTTER_WIDTH)).flex_shrink_0()),
-                )
-                .into_any_element(),
-        )
     }
 
     fn render_queue_viewport(
@@ -436,20 +372,19 @@ impl OptimizerApp {
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, window, cx| {
-                    if this.active_job.is_none() {
-                        if let Some(tab) = this
-                            .tabs
-                            .iter_mut()
-                            .find(|tab| tab.profile.id == list_tab_id)
-                        {
-                            tab.selection.clear();
-                        }
-                        this.queue_focus.focus(window, cx);
-                        cx.notify();
+                    if !this
+                        .model
+                        .as_ref()
+                        .is_some_and(|model| model.file_filter_disabled)
+                    {
+                        cx.emit(QueueViewEvent::ViewClicked {
+                            tab_id: list_tab_id,
+                        });
+                        this.focus.focus(window, cx);
                     }
                 }),
             )
-            .track_focus(&self.queue_focus)
+            .track_focus(&self.focus)
             .flex_1()
             .w_full()
             .flex()
@@ -492,7 +427,7 @@ impl OptimizerApp {
                     .h_full()
                     .when(shown > 0, |gutter| {
                         gutter.child(
-                            Scrollbar::vertical(&self.queue_scroll)
+                            Scrollbar::vertical(&self.scroll)
                                 .mode(ScrollbarMode::Always)
                                 .viewport_from_layout(),
                         )
@@ -502,9 +437,171 @@ impl OptimizerApp {
     }
 }
 
-fn render_file_row(row: &FileRow, list_tab_id: Uuid, cx: &mut Context<OptimizerApp>) -> AnyElement {
+impl EventEmitter<QueueViewEvent> for QueueView {}
+
+impl Render for QueueView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_queue(window, cx)
+    }
+}
+
+struct CachedRows {
+    key: QueueSourceKey,
+    measurement: RowMeasurementKey,
+    list_width: Pixels,
+    rows: Rc<Vec<FileRow>>,
+    sizes: Rc<Vec<gpui_kit::Size<Pixels>>>,
+}
+
+#[derive(Clone, Debug, Hash, PartialEq, Eq)]
+struct RowMeasurementKey {
+    text_width_bits: u32,
+    font_size_bits: u32,
+    line_height_bits: u32,
+    scale_factor_bits: u32,
+    font_style: String,
+    line_clamp: Option<usize>,
+}
+
+struct RowHeightCache {
+    key: RowMeasurementKey,
+    heights: HashMap<Uuid, Pixels>,
+}
+
+struct LastRowLayout {
+    tab_id: Uuid,
+    key: RowMeasurementKey,
+    file_ids: Vec<Uuid>,
+    heights: Vec<Pixels>,
+}
+
+fn measurement_key(text_width: Pixels, window: &Window) -> RowMeasurementKey {
+    let text_style = window.text_style();
+    RowMeasurementKey {
+        text_width_bits: text_width.as_f32().to_bits(),
+        font_size_bits: text_style
+            .font_size
+            .to_pixels(window.rem_size())
+            .as_f32()
+            .to_bits(),
+        line_height_bits: window.line_height().as_f32().to_bits(),
+        scale_factor_bits: window.scale_factor().to_bits(),
+        font_style: format!("{:?};{:?}", text_style.font(), text_style.white_space),
+        line_clamp: text_style.line_clamp,
+    }
+}
+
+fn render_file_filter(
+    file_filter: Option<Entity<InputState>>,
+    filter_text: String,
+    disabled: bool,
+    cx: &mut Context<QueueView>,
+) -> AnyElement {
+    let Some(file_filter) = file_filter else {
+        return div().flex_1().min_w(px(0.)).into_any_element();
+    };
+    let value_is_empty = filter_text.is_empty();
+    let background = if value_is_empty {
+        cx.theme().background
+    } else {
+        cx.theme().primary.opacity(0.12)
+    };
+    let border = if value_is_empty {
+        cx.theme().input
+    } else {
+        cx.theme().primary.opacity(0.55)
+    };
+    div()
+        .id("file-filter-field")
+        .flex()
+        .flex_1()
+        .min_w(px(0.))
+        .h(px(28.))
+        .items_center()
+        .px_2()
+        .rounded_sm()
+        .border_1()
+        .border_color(border)
+        .bg(background)
+        .child(
+            Input::new(&file_filter)
+                .id("file-filter")
+                .aria_label("Filter files")
+                .appearance(false)
+                .focus_bordered(false)
+                .disabled(disabled)
+                .flex_1()
+                .min_w(px(0.)),
+        )
+        .into_any_element()
+}
+
+fn render_queue_header(
+    total: usize,
+    file_filter_field: AnyElement,
+    status_filter_field: AnyElement,
+    cx: &mut Context<QueueView>,
+) -> Option<AnyElement> {
+    if total == 0 {
+        return None;
+    }
+    Some(
+        div()
+            .id("queue-header")
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .py_1()
+            .pl_2()
+            .pr_0()
+            .bg(cx.theme().muted)
+            .child(
+                div()
+                    .w_full()
+                    .h(px(20.))
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().min_w(px(0.)).mr_3().child(tr("File")))
+                    .child(
+                        div()
+                            .w(px(FILE_STATUS_COLUMN_WIDTH))
+                            .flex_shrink_0()
+                            .mr_3()
+                            .child(tr("Status")),
+                    )
+                    .child(
+                        div()
+                            .w(px(FILE_LOG_COLUMN_WIDTH))
+                            .flex_shrink_0()
+                            .mr_2()
+                            .child(tr("Log")),
+                    )
+                    .child(div().w(px(QUEUE_SCROLLBAR_GUTTER_WIDTH)).flex_shrink_0()),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .child(div().flex_1().min_w(px(0.)).mr_3().child(file_filter_field))
+                    .child(
+                        div()
+                            .w(px(FILE_STATUS_COLUMN_WIDTH))
+                            .flex_shrink_0()
+                            .mr_3()
+                            .child(status_filter_field),
+                    )
+                    .child(div().w(px(FILE_LOG_COLUMN_WIDTH)).flex_shrink_0().mr_2())
+                    .child(div().w(px(QUEUE_SCROLLBAR_GUTTER_WIDTH)).flex_shrink_0()),
+            )
+            .into_any_element(),
+    )
+}
+
+fn render_file_row(row: &FileRow, list_tab_id: Uuid, cx: &mut Context<QueueView>) -> AnyElement {
     let file_id = row.file_id;
-    let original_index = row.original_index;
     let path = row.path.clone();
     let tooltip_path = row.tooltip_path.clone();
     let status = row.status.clone();
@@ -549,25 +646,20 @@ fn render_file_row(row: &FileRow, list_tab_id: Uuid, cx: &mut Context<OptimizerA
             MouseButton::Left,
             cx.listener(move |this, event: &MouseDownEvent, window, cx| {
                 cx.stop_propagation();
-                if this.active_job.is_some() {
+                if this
+                    .model
+                    .as_ref()
+                    .is_some_and(|model| model.file_filter_disabled)
+                {
                     return;
                 }
-                if let Some(tab) = this
-                    .tabs
-                    .iter_mut()
-                    .find(|tab| tab.profile.id == list_tab_id)
-                {
-                    let visible = tab.visible_indices();
-                    tab.selection.click(
-                        &tab.files,
-                        &visible,
-                        original_index,
-                        event.modifiers.control,
-                        event.modifiers.shift,
-                    );
-                }
-                this.queue_focus.focus(window, cx);
-                cx.notify();
+                cx.emit(QueueViewEvent::FileClicked {
+                    tab_id: list_tab_id,
+                    file_id,
+                    control: event.modifiers.control,
+                    shift: event.modifiers.shift,
+                });
+                this.focus.focus(window, cx);
             }),
         )
         .child(
@@ -607,9 +699,11 @@ fn render_file_row(row: &FileRow, list_tab_id: Uuid, cx: &mut Context<OptimizerA
                         .icon(Icon::new(LucideIcon::FileText))
                         .outline()
                         .disabled(!log_enabled)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.log_dialog = Some((list_tab_id, Some(file_id)));
-                            cx.notify();
+                        .on_click(cx.listener(move |_, _, _, cx| {
+                            cx.emit(QueueViewEvent::OpenFileLog {
+                                tab_id: list_tab_id,
+                                file_id,
+                            });
                         })),
                 ),
         )
@@ -675,5 +769,124 @@ impl Render for RunningProgress {
             .text_size(rems(0.8125))
             .px_2()
             .child(label)
+    }
+}
+
+impl OptimizerApp {
+    pub(super) fn render_queue(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.sync_queue_view(cx);
+        self.queue_view.clone().into_any_element()
+    }
+
+    pub(super) fn sync_queue_view(&self, cx: &mut Context<Self>) {
+        let selected_index = self.selected_index();
+        let selected_tab = selected_index.map(|index| &self.tabs[index]);
+        let key = QueueSourceKey {
+            tab_id: selected_tab.map(|tab| tab.profile.id),
+            revision: selected_tab.map_or(0, |tab| tab.revision),
+            selection_revision: selected_tab.map_or(0, |tab| tab.selection.revision),
+            filter: selected_tab.map_or_else(String::new, |tab| tab.file_filter_text.clone()),
+            status_filter: selected_tab.and_then(|tab| tab.status_filter.clone()),
+            language: self.config.lang.clone(),
+            locked: self.active_job.is_some(),
+        };
+        if self.queue_view.read(cx).has_key(&key) {
+            return;
+        }
+        let total = selected_tab.map_or(0, |tab| tab.files.len());
+        let rows = selected_tab
+            .map(|tab| {
+                let tab_id = tab.profile.id;
+                tab.visible_indices()
+                    .into_iter()
+                    .map(|original_index| {
+                        let file = &tab.files[original_index];
+                        FileRow {
+                            file_id: file.id,
+                            path: display_file_name(&file.path),
+                            tooltip_path: validation::display_path(&file.path),
+                            status: file_status_text(file),
+                            status_type: file.status,
+                            running_progress: self
+                                .active_job
+                                .as_ref()
+                                .filter(|job| {
+                                    job.tab_id == tab_id && file.status == FileStatus::Running
+                                })
+                                .and_then(|job| {
+                                    job.running_progress
+                                        .get(file.path.to_string_lossy().as_ref())
+                                })
+                                .cloned(),
+                            selected: tab.selection.selected.contains(&file.id),
+                            log_enabled: self.has_file_log(tab_id, file.id),
+                            height: px(36.),
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let model = QueueModel {
+            key,
+            total,
+            rows,
+            file_filter: selected_tab.map(|tab| tab.file_filter.clone()),
+            file_filter_disabled: self.active_job.is_some(),
+            status_options: status_select_options(selected_tab),
+            status_select: self.status_filter_select.clone(),
+        };
+        self.queue_view
+            .update(cx, |view, cx| view.set_model(model, cx));
+    }
+
+    pub(super) fn handle_queue_view_event(
+        &mut self,
+        event: QueueViewEvent,
+        cx: &mut Context<Self>,
+    ) {
+        match event {
+            QueueViewEvent::ViewClicked { tab_id } => {
+                if self.active_job.is_none()
+                    && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.profile.id == tab_id)
+                {
+                    tab.selection.clear();
+                    cx.notify();
+                }
+            }
+            QueueViewEvent::FileClicked {
+                tab_id,
+                file_id,
+                control,
+                shift,
+            } => {
+                if self.active_job.is_some() {
+                    return;
+                }
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.profile.id == tab_id)
+                    && let Some(&original_index) = tab.file_index.get(&file_id)
+                {
+                    let visible = tab.visible_indices();
+                    if visible.contains(&original_index) {
+                        tab.selection
+                            .click(&tab.files, &visible, original_index, control, shift);
+                        cx.notify();
+                    }
+                }
+            }
+            QueueViewEvent::OpenFileLog { tab_id, file_id } => {
+                if self
+                    .tabs
+                    .iter()
+                    .any(|tab| tab.profile.id == tab_id && tab.file_index.contains_key(&file_id))
+                {
+                    self.log_dialog = Some((tab_id, Some(file_id)));
+                    cx.notify();
+                }
+            }
+        }
     }
 }

@@ -353,6 +353,7 @@ pub enum ProgressEvent {
         output_path: String,
         input_bytes: u64,
         output_bytes: u64,
+        static_webp_dimension_limit_retained: usize,
     },
     /// ZIP skipped by archive/output policy
     ZipSkipped { path: String, reason: String },
@@ -366,5 +367,6 @@ pub enum ProgressEvent {
         failed: usize,
         total_input_bytes: u64,
         total_output_bytes: u64,
+        static_webp_dimension_limit_retained: usize,
     },
 }

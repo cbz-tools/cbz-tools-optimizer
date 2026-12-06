@@ -117,8 +117,8 @@ impl OptimizerApp {
                 ) && let Some(visible_index) = visible.iter().position(|&file_index| {
                     tab.files.get(file_index).is_some_and(|file| file.id == id)
                 }) {
-                    self.queue_scroll
-                        .scroll_to_item(visible_index, gpui_kit::ScrollStrategy::Nearest);
+                    self.queue_view
+                        .update(cx, |view, _| view.scroll_to_item(visible_index));
                     cx.notify();
                 }
             }

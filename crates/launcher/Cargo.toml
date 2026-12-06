@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
 build = "build.rs"
 
 [[bin]]
@@ -23,13 +24,13 @@ required-features = ["windows-launcher"]
 windows-launcher = []
 
 [dependencies]
-sha2 = "0.10"
+sha2 = "0.11"
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
 
 [build-dependencies]
-sha2 = "0.10"
+sha2 = "0.11"
 
 [package.metadata.winres]
 FileDescription = "CBZ Optimizer"

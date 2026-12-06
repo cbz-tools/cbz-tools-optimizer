@@ -8,7 +8,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 authors = ["cbz-tools"]
 license = "MIT"
@@ -27,14 +27,15 @@ lto = "thin"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "avif", "avif-native", "bmp", "tiff"] }
 fast_image_resize = { version = "6.1.0", features = ["image"] }
 turbojpeg = { version = "=1.5.1", default-features = false, features = ["cmake", "require-simd"] }
-webp = "=0.3.1"
+# Keep static and animated WebP on the same upstream libwebp build.
+libwebp-sys = { version = "=0.14.4", default-features = false }
 # AVIF output through SVT-AV1. AVIF input remains image + dav1d.
 avif-serialize = "0.8.8"
 avif-parse = "2.1"
 ravif = { version = "0.13", default-features = false }
 shiguredo_svt_av1 = "2026.1.0"
 # Shared codec for animated WebP, published on crates.io.
-webp-anim = "=0.1.1"
+webp-anim = "=0.1.2"
 # GIF input is decoded to RGBA and encoded by webp-anim; no GIF quantizer is used.
 zengif = { version = "=0.7.3", default-features = false, features = ["std"] }
 # Parallelism
@@ -44,8 +45,8 @@ zip = { version = "2.2", default-features = false, features = ["deflate-flate2",
 # Select zip's portable Deflate backend explicitly without enabling its unused Zopfli encoder.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 quick-xml = "0.39.2"
-# RAR input (UnRAR backend; enabled by the CLI and GUI crates)
-unrar = "0.5"
+# RAR input (pure Rust backend; enabled by the CLI and GUI crates)
+rars = { version = "=0.13.2", default-features = false, features = ["encryption", "cjk-names"] }
 # Error handling
 anyhow = "1.0"
 # Serialization (config persistence)
