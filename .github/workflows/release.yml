@@ -187,15 +187,15 @@ jobs:
 
   build-macos:
     name: Build macOS (CLI only)
-    runs-on: macos-latest
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
 
       - name: Install Rust stable
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install dav1d
-        run: brew install dav1d pkg-config nasm
+      - name: Install build dependencies
+        run: brew install meson ninja pkg-config nasm
 
       - name: Cache cargo
         uses: actions/cache@v4
@@ -207,33 +207,12 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Build CLI
-        env:
-          SYSTEM_DEPS_DAV1D_LINK: static
-        run: cargo build --release --locked -p cbz-tools-optimizer-cli
-
-      - name: Report macOS architecture
-        run: |
-          uname -m
-          rustc -vV
-          file target/release/cbz-opt-core
-
-      - name: Package
-        run: |
-          tag="${{ github.ref_name }}"
-          dir="cbz-tools-optimizer-${tag}-macos-arm64"
-          mkdir "$dir"
-          cp target/release/cbz-opt-core "$dir/cbz-opt"
-          cp README.md LICENSE THIRDPARTY_LICENSES.md "$dir/"
-          mkdir -p "$dir/third_party/dav1d" "$dir/third_party/svt-av1" "$dir/third_party/shiguredo_svt_av1"
-          cp third_party/dav1d/LICENSE "$dir/third_party/dav1d/"
-          cp third_party/svt-av1/LICENSE "$dir/third_party/svt-av1/"
-          cp third_party/shiguredo_svt_av1/LICENSE "$dir/third_party/shiguredo_svt_av1/"
-          tar czf "${dir}.tar.gz" "$dir"
+      - name: Build, package, and verify macOS artifact
+        run: bash scripts/build_macos_release.sh "${{ github.ref_name }}" target/package
 
       - name: Upload to Release
         uses: softprops/action-gh-release@v2
         with:
           name: ${{ github.ref_name }}
-          files: "*.tar.gz"
+          files: "target/package/*.tar.gz"
           body: "[**Changelog**](https://github.com/cbz-tools/cbz-tools-optimizer/blob/master/CHANGELOG.md)"
