@@ -8,6 +8,10 @@ repository.workspace = true
 
 [dependencies]
 image.workspace = true
+jxl.workspace = true
+jixel.workspace = true
+malmal-reconstruct.workspace = true
+malmal-jxl-jbr.workspace = true
 fast_image_resize.workspace = true
 turbojpeg.workspace = true
 libwebp-sys.workspace = true

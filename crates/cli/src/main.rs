@@ -61,6 +61,7 @@ struct Args {
     ///   png     : convert all images to PNG
     ///   webp    : convert all images to lossless WebP
     ///   avif    : convert all images to AVIF
+    ///   jxl     : convert supported static images to lossless JPEG XL (requires --convert-only)
     ///   original: keep original format
     #[arg(long, value_enum, default_value = "jpeg", verbatim_doc_comment)]
     output_format: OutputFormat,
@@ -163,6 +164,10 @@ fn main() -> Result<()> {
             "--animated-webp-kmin/--animated-webp-kmax must satisfy kmax >= 2, 0 <= kmin < kmax, and kmin > kmax / 2"
         );
     }
+    ensure!(
+        args.output_format != OutputFormat::Jxl || args.convert_only,
+        "JPEG XL output requires --convert-only"
+    );
     let json_mode = args.json;
 
     // Warn and confirm before overwriting originals when suffix is empty and overwrite mode is on

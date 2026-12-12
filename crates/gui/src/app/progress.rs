@@ -2,6 +2,59 @@ use super::*;
 use crate::job_log::JobResultCounts;
 use gpui_kit::AnyElement;
 
+pub(super) fn display_size(bytes: u64) -> String {
+    const UNITS: [(&str, u64); 4] = [
+        ("TB", 1 << 40),
+        ("GB", 1 << 30),
+        ("MB", 1 << 20),
+        ("KB", 1 << 10),
+    ];
+    for (label, scale) in UNITS {
+        if bytes >= scale {
+            return format!("{:.2} {label}", bytes as f64 / scale as f64);
+        }
+    }
+    format!("{bytes} B")
+}
+
+pub(super) fn display_size_change(input: u64, output: u64) -> String {
+    let before = display_size(input);
+    let after = display_size(output);
+    let percent = if input == 0 {
+        String::new()
+    } else if input == output {
+        " (0%)".to_owned()
+    } else {
+        let sign = if output > input { '+' } else { '-' };
+        let magnitude = input.abs_diff(output) as f64 / input as f64 * 100.0;
+        format!(" ({sign}{magnitude:.0}%)")
+    };
+    format!("{before} → {after}{percent}")
+}
+
+pub(super) fn compact_size_change(input: u64, output: u64) -> String {
+    let before = display_size(input);
+    let after = display_size(output);
+    if let Some((number, unit)) = before.rsplit_once(' ')
+        && let Some((_, after_unit)) = after.rsplit_once(' ')
+        && unit == after_unit
+    {
+        format!("{number}→{after}")
+    } else {
+        format!("{before}→{after}")
+    }
+}
+
+pub(super) fn display_finished_time(ms: u128) -> String {
+    if ms < 1000 {
+        return "<1s".to_owned();
+    }
+    let seconds = ms / 1000 + u128::from(ms % 1000 >= 500);
+    cbz_tools_optimizer_core::format_elapsed(u64::try_from(seconds).unwrap_or(u64::MAX))
+}
+
+pub(super) const SUMMARY_SEPARATOR: &str = " | ";
+
 const EXECUTION_BUTTON_WIDTH: f32 = 128.;
 const EXECUTION_TOGGLE_BUTTON_WIDTH: f32 = 28.;
 const EXECUTION_CONTROL_WIDTH: f32 = EXECUTION_BUTTON_WIDTH + EXECUTION_TOGGLE_BUTTON_WIDTH;
@@ -24,7 +77,7 @@ struct RunningSummary {
 #[derive(PartialEq, Eq)]
 struct FinishedSummary {
     totals: Option<(u64, u64)>,
-    duration_seconds: u64,
+    duration_ms: u128,
     static_webp_dimension_limit_retained: usize,
 }
 
@@ -83,23 +136,19 @@ impl Render for JobSummaryView {
             if let Some((input_bytes, output_bytes)) =
                 summary.totals.filter(|(input, _)| *input > 0)
             {
-                let input = cbz_tools_optimizer_core::format_size(input_bytes);
-                let output = cbz_tools_optimizer_core::format_size(output_bytes);
-                if output_bytes <= input_bytes {
-                    let percent = (input_bytes - output_bytes) as f64 / input_bytes as f64 * 100.0;
-                    parts.push(format!("Saved: {input} → {output} (-{percent:.0}%)"));
+                let label = if output_bytes > input_bytes {
+                    "Size increased"
                 } else {
-                    let percent = (output_bytes - input_bytes) as f64 / input_bytes as f64 * 100.0;
-                    parts.push(format!(
-                        "Size increased: {input} → {output} (+{percent:.0}%)"
-                    ));
-                }
+                    "Saved"
+                };
+                parts.push(format!(
+                    "{label}: {}",
+                    display_size_change(input_bytes, output_bytes)
+                ));
             }
-            parts.push(cbz_tools_optimizer_core::format_elapsed(
-                summary.duration_seconds,
-            ));
+            parts.push(display_finished_time(summary.duration_ms));
         }
-        let text = parts.join(" | ");
+        let text = parts.join(SUMMARY_SEPARATOR);
         let tooltip = text.clone();
         progress_area = progress_area.child(
             div()
@@ -194,7 +243,7 @@ impl OptimizerApp {
                         totals: summary
                             .totals
                             .map(|totals| (totals.input_bytes, totals.output_bytes)),
-                        duration_seconds: summary.duration.as_secs(),
+                        duration_ms: summary.duration.as_millis(),
                         static_webp_dimension_limit_retained: summary
                             .static_webp_dimension_limit_retained,
                     }),

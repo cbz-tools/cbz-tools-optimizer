@@ -107,22 +107,27 @@ fn parse_animated_webp_output_policy(value: &str) -> AnimatedWebpOutputPolicy {
     }
 }
 
+pub(crate) fn parse_size_preset(value: &str) -> SizePreset {
+    match value {
+        "full-hd" => SizePreset::FullHd,
+        "hd" => SizePreset::Hd,
+        "four-k" => SizePreset::FourK,
+        "ipad-pro" => SizePreset::IpadPro,
+        "ipad-air" => SizePreset::IpadAir,
+        "kindle" => SizePreset::Kindle,
+        "custom" => SizePreset::Custom,
+        _ => SizePreset::Ipad,
+    }
+}
+
 impl ProfileSettings {
     pub fn optimize_config(&self) -> OptimizeConfig {
-        let preset = match self.preset.as_str() {
-            "full-hd" => SizePreset::FullHd,
-            "hd" => SizePreset::Hd,
-            "four-k" => SizePreset::FourK,
-            "ipad-pro" => SizePreset::IpadPro,
-            "ipad-air" => SizePreset::IpadAir,
-            "kindle" => SizePreset::Kindle,
-            "custom" => SizePreset::Custom,
-            _ => SizePreset::Ipad,
-        };
+        let preset = parse_size_preset(&self.preset);
         let output_format = match self.output_format.as_str() {
             "png" => OutputFormat::Png,
             "webp" => OutputFormat::Webp,
             "avif" => OutputFormat::Avif,
+            "jxl" => OutputFormat::Jxl,
             "original" => OutputFormat::Original,
             _ => OutputFormat::Jpeg,
         };

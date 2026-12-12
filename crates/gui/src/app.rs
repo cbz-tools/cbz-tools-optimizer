@@ -63,8 +63,6 @@ use crate::{
 };
 
 const APP_TITLE: &str = "CBZ Optimizer";
-const FILE_STATUS_COLUMN_WIDTH: f32 = 180.;
-const FILE_LOG_COLUMN_WIDTH: f32 = 40.;
 const QUEUE_SCROLLBAR_GUTTER_WIDTH: f32 = 16.;
 #[derive(Clone, Copy)]
 enum JobTarget {
@@ -83,7 +81,7 @@ Use + to add a tab. Click a tab to switch profiles. Right-click a tab to rename,
 
 SETTINGS: GENERAL
 Profile name is required. Image size presets are iPad (2048×1536, default), iPad Air (2360×1640), iPad Pro (2732×2048), Kindle (1264×1680), HD (1280×720), Full HD (1920×1080), 4K (3840×2160), and Custom. Maximum width and height are only editable with Custom; each value must be positive and no greater than 65535 pixels.
-Output format can be JPEG, PNG, WebP, AVIF or Original. Quality is 1–100 (default 85) and is enabled for JPEG, or Original when Convert Only is off. Animated WebP encoding uses the saved quality setting. Static resize filters are Bilinear, Catmull-Rom (default) and Lanczos3.
+Output format can be JPEG, PNG, WebP, AVIF, JPEG XL or Original. JPEG XL output requires Convert Only. Quality is 1–100 (default 85) and is enabled for JPEG, or Original when Convert Only is off. Animated WebP encoding uses the saved quality setting. Static resize filters are Bilinear, Catmull-Rom (default) and Lanczos3.
 Convert Only skips static resizing and passes through matching static formats. Animated GIFs are still converted to animated WebP without resizing; animated WebP can pass through in WebP or Original mode. Output directory is blank by default (write beside the input); suffix defaults to _new. Existing output can be skipped (default), overwritten or renamed. Threads accepts 0–256; 0 selects the automatic thread budget. Log mode is CLI, Silent, Both or File. Keep job log history retains up to 20 runs per tab when enabled; otherwise only the latest run is kept.
 
 SETTINGS: ANIMATED WEBP
@@ -112,6 +110,7 @@ struct QueuedFile {
     id: Uuid,
     path: PathBuf,
     canonical_path: PathBuf,
+    input_bytes: u64,
     status: FileStatus,
     failure_detail: Option<String>,
 }
@@ -272,6 +271,7 @@ struct TabState {
     settings_error: Option<String>,
     name: Entity<InputState>,
     fields: HashMap<&'static str, Entity<InputState>>,
+    quality_slider: settings::QualitySlider,
     draft: crate::profile::ProfileSettings,
     file_filter: Entity<InputState>,
     file_filter_text: String,
@@ -285,6 +285,21 @@ struct TabState {
 }
 
 impl TabState {
+    fn replace_settings_fields(
+        &mut self,
+        values: &crate::profile::ProfileSettings,
+        window: &mut Window,
+        cx: &mut Context<OptimizerApp>,
+    ) {
+        self.fields = settings::make_fields(values, window, cx);
+        self.quality_slider = settings::QualitySlider::new(
+            &self.fields["jpeg_quality"],
+            values.jpeg_quality,
+            window,
+            cx,
+        );
+    }
+
     fn new(profile: OptProfile, window: &mut Window, cx: &mut Context<OptimizerApp>) -> Self {
         let name_value = profile.display_name.clone();
         let name = cx.new(|cx| {
@@ -293,6 +308,12 @@ impl TabState {
             state
         });
         let fields = settings::make_fields(&profile.settings, window, cx);
+        let quality_slider = settings::QualitySlider::new(
+            &fields["jpeg_quality"],
+            profile.settings.jpeg_quality,
+            window,
+            cx,
+        );
         let draft = profile.settings.clone();
         let file_filter = cx.new(|cx| InputState::new(window, cx).placeholder("Filter files..."));
         let filter_tab_id = profile.id;
@@ -329,6 +350,7 @@ impl TabState {
             settings_error: None,
             name,
             fields,
+            quality_slider,
             draft,
             file_filter,
             file_filter_text: String::new(),
@@ -736,7 +758,7 @@ impl OptimizerApp {
             tab.name.update(cx, |state, cx| {
                 state.set_value(profile.display_name, window, cx)
             });
-            tab.fields = settings::make_fields(&profile.settings, window, cx);
+            tab.replace_settings_fields(&profile.settings, window, cx);
             tab.draft = profile.settings;
             tab.settings_error = None;
             tab.settings_expanded = false;

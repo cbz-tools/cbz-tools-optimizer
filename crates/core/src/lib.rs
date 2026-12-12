@@ -2,6 +2,7 @@ pub mod animated_webp;
 pub mod archive;
 mod epub;
 pub(crate) mod gif;
+mod jxl;
 pub mod processor;
 pub mod resize;
 
@@ -45,6 +46,8 @@ pub enum OutputFormat {
     Webp,
     /// Convert all images to AVIF
     Avif,
+    /// Convert supported static images to lossless JPEG XL
+    Jxl,
 }
 
 /// Product-level encoding settings for animated WebP entries.

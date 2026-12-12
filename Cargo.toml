@@ -8,7 +8,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.2"
+version = "0.3.3"
 edition = "2021"
 authors = ["cbz-tools"]
 license = "MIT"
@@ -25,6 +25,14 @@ lto = "thin"
 [workspace.dependencies]
 # Image processing
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "avif", "avif-native", "bmp", "tiff"] }
+jxl = { version = "=0.8.0", default-features = false, features = ["all-simd"] }
+jixel = { version = "=0.5.15", default-features = false, features = ["avx", "neon", "sse", "splines"] }
+# The selected `jxl` decoder exposes jbrd data but does not reconstruct JPEG
+# bitstreams. Keep reconstruction in pure Rust so exact JPEG recovery can be
+# verified without a native library or runtime helper.
+malmal-reconstruct = { package = "malmal-jxl-oxide", version = "=0.12.6", default-features = false }
+# Pin the public reconstruction fixes used by malmal-jxl-oxide.
+malmal-jxl-jbr = { version = "=0.2.2", default-features = false }
 fast_image_resize = { version = "6.1.0", features = ["image"] }
 turbojpeg = { version = "=1.5.1", default-features = false, features = ["cmake", "require-simd"] }
 # Keep static and animated WebP on the same upstream libwebp build.

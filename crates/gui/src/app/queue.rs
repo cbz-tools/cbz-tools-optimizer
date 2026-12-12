@@ -5,6 +5,10 @@ use gpui_kit::base::{Scrollbar, ScrollbarMode, VirtualListScrollHandle, v_virtua
 use gpui_kit::{AnyElement, EventEmitter, MouseButton, MouseDownEvent, Pixels};
 
 const STATUS_FILTER_MENU_WIDTH: f32 = 160.;
+const FILE_STATUS_COLUMN_WIDTH: f32 = 100.;
+const FILE_RESULT_COLUMN_WIDTH: f32 = 160.;
+const FILE_LOG_COLUMN_WIDTH: f32 = 34.;
+const FILE_COLUMN_GAP: f32 = 5.;
 
 #[derive(Clone, PartialEq, Eq)]
 pub(super) struct QueueSourceKey {
@@ -27,6 +31,9 @@ pub(super) struct FileRow {
     pub(super) running_progress: Option<Entity<RunningProgress>>,
     pub(super) selected: bool,
     pub(super) log_enabled: bool,
+    size_label: String,
+    size_detail: String,
+    time_label: String,
     height: Pixels,
 }
 
@@ -545,61 +552,60 @@ fn render_queue_header(
     if total == 0 {
         return None;
     }
+    // Header and rows share padding, column widths and inter-column spacing.
+    let headers = div()
+        .h(px(20.))
+        .flex()
+        .items_center()
+        .gap(px(FILE_COLUMN_GAP))
+        .child(div().flex_1().min_w_0().child(tr("File")))
+        .child(queue_column(FILE_STATUS_COLUMN_WIDTH).child(tr("Status")))
+        .child(
+            queue_column(FILE_RESULT_COLUMN_WIDTH)
+                .text_right()
+                .child(tr("Size / Time")),
+        )
+        .child(
+            queue_column(FILE_LOG_COLUMN_WIDTH)
+                .text_center()
+                .child(tr("Log")),
+        );
+    let filters = div()
+        .h(px(28.))
+        .flex()
+        .items_center()
+        .gap(px(FILE_COLUMN_GAP))
+        .child(div().flex_1().min_w_0().child(file_filter_field))
+        .child(queue_column(FILE_STATUS_COLUMN_WIDTH).child(status_filter_field))
+        .child(queue_column(FILE_RESULT_COLUMN_WIDTH))
+        .child(queue_column(FILE_LOG_COLUMN_WIDTH));
     Some(
         div()
             .id("queue-header")
             .w_full()
             .flex()
-            .flex_col()
-            .gap_1()
-            .py_1()
-            .pl_2()
-            .pr_0()
+            .px(px(1.))
             .bg(cx.theme().muted)
             .child(
                 div()
-                    .w_full()
-                    .h(px(20.))
                     .flex()
-                    .items_center()
-                    .child(div().flex_1().min_w(px(0.)).mr_3().child(tr("File")))
-                    .child(
-                        div()
-                            .w(px(FILE_STATUS_COLUMN_WIDTH))
-                            .flex_shrink_0()
-                            .mr_3()
-                            .child(tr("Status")),
-                    )
-                    .child(
-                        div()
-                            .w(px(FILE_LOG_COLUMN_WIDTH))
-                            .flex_shrink_0()
-                            .mr_2()
-                            .child(tr("Log")),
-                    )
-                    .child(div().w(px(QUEUE_SCROLLBAR_GUTTER_WIDTH)).flex_shrink_0()),
+                    .flex_col()
+                    .flex_1()
+                    .min_w_0()
+                    .gap_1()
+                    .px_2()
+                    .py_1()
+                    .child(headers)
+                    .child(filters),
             )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(28.))
-                    .flex()
-                    .items_center()
-                    .child(div().flex_1().min_w(px(0.)).mr_3().child(file_filter_field))
-                    .child(
-                        div()
-                            .w(px(FILE_STATUS_COLUMN_WIDTH))
-                            .flex_shrink_0()
-                            .mr_3()
-                            .child(status_filter_field),
-                    )
-                    .child(div().w(px(FILE_LOG_COLUMN_WIDTH)).flex_shrink_0().mr_2())
-                    .child(div().w(px(QUEUE_SCROLLBAR_GUTTER_WIDTH)).flex_shrink_0()),
-            )
+            .child(queue_column(QUEUE_SCROLLBAR_GUTTER_WIDTH))
             .into_any_element(),
     )
 }
 
+fn queue_column(width: f32) -> gpui_kit::Div {
+    div().w(px(width)).flex_shrink_0()
+}
 fn render_file_row(row: &FileRow, list_tab_id: Uuid, cx: &mut Context<QueueView>) -> AnyElement {
     let file_id = row.file_id;
     let path = row.path.clone();
@@ -637,7 +643,7 @@ fn render_file_row(row: &FileRow, list_tab_id: Uuid, cx: &mut Context<QueueView>
         .h(row.height)
         .flex()
         .items_center()
-        .gap_3()
+        .gap(px(FILE_COLUMN_GAP))
         .px_2()
         .bg(row_bg)
         .text_color(row_foreground)
@@ -684,10 +690,9 @@ fn render_file_row(row: &FileRow, list_tab_id: Uuid, cx: &mut Context<QueueView>
                     None => status_tag.into_any_element(),
                 }),
         )
+        .child(render_result_cell(row))
         .child(
-            div()
-                .w(px(FILE_LOG_COLUMN_WIDTH))
-                .flex_shrink_0()
+            queue_column(FILE_LOG_COLUMN_WIDTH)
                 .flex()
                 .justify_center()
                 .child(
@@ -710,6 +715,25 @@ fn render_file_row(row: &FileRow, list_tab_id: Uuid, cx: &mut Context<QueueView>
         .into_any_element()
 }
 
+fn result_text(size: &str, time: &str) -> String {
+    if time.is_empty() {
+        size.to_owned()
+    } else {
+        format!("{size}{}{time}", progress::SUMMARY_SEPARATOR)
+    }
+}
+
+fn render_result_cell(row: &FileRow) -> impl IntoElement {
+    let detail = result_text(&row.size_detail, &row.time_label);
+    queue_column(FILE_RESULT_COLUMN_WIDTH)
+        .id("file-result")
+        .text_size(px(12.))
+        .text_right()
+        .truncate()
+        .child(result_text(&row.size_label, &row.time_label))
+        .tooltip(move |window, cx| Tooltip::new(detail.clone()).build(window, cx))
+}
+
 fn queue_list_width(window: &Window) -> Pixels {
     let root_padding = rems(0.75).to_pixels(window.rem_size()) * 2.0;
     (window.bounds().size.width - root_padding - px(2.) - px(QUEUE_SCROLLBAR_GUTTER_WIDTH))
@@ -718,12 +742,10 @@ fn queue_list_width(window: &Window) -> Pixels {
 
 fn file_name_column_width(list_width: Pixels, window: &Window) -> Pixels {
     let row_padding = rems(0.5).to_pixels(window.rem_size()) * 2.0;
-    let inter_column_gaps = rems(0.75).to_pixels(window.rem_size()) * 2.0;
-    let status_margin = rems(0.75).to_pixels(window.rem_size());
-    let log_margin = rems(0.5).to_pixels(window.rem_size());
-    let fixed_columns = px(FILE_STATUS_COLUMN_WIDTH) + px(FILE_LOG_COLUMN_WIDTH);
-    (list_width - row_padding - inter_column_gaps - status_margin - log_margin - fixed_columns)
-        .max(px(1.))
+    let inter_column_gaps = px(FILE_COLUMN_GAP * 3.);
+    let fixed_columns =
+        px(FILE_STATUS_COLUMN_WIDTH + FILE_RESULT_COLUMN_WIDTH + FILE_LOG_COLUMN_WIDTH);
+    (list_width - row_padding - inter_column_gaps - fixed_columns).max(px(1.))
 }
 
 fn measure_file_name_height(
@@ -805,6 +827,30 @@ impl OptimizerApp {
                     .into_iter()
                     .map(|original_index| {
                         let file = &tab.files[original_index];
+                        let entry = self
+                            .file_logs
+                            .get(&(tab_id, file.id))
+                            .map(|(entry, _, _)| entry)
+                            .filter(|entry| entry.status == file.status);
+                        let input = entry
+                            .and_then(|entry| entry.input_bytes)
+                            .unwrap_or(file.input_bytes);
+                        let output = entry
+                            .filter(|_| file.status == FileStatus::Completed)
+                            .and_then(|entry| entry.output_bytes);
+                        let (size_label, size_detail) = match output {
+                            Some(output) => (
+                                progress::compact_size_change(input, output),
+                                progress::display_size_change(input, output),
+                            ),
+                            None => {
+                                let size = progress::display_size(input);
+                                (size.clone(), size)
+                            }
+                        };
+                        let time_label = entry
+                            .and_then(|entry| entry.duration_ms)
+                            .map_or_else(String::new, progress::display_finished_time);
                         FileRow {
                             file_id: file.id,
                             path: display_file_name(&file.path),
@@ -824,6 +870,9 @@ impl OptimizerApp {
                                 .cloned(),
                             selected: tab.selection.selected.contains(&file.id),
                             log_enabled: self.has_file_log(tab_id, file.id),
+                            size_label,
+                            size_detail,
+                            time_label,
                             height: px(36.),
                         }
                     })

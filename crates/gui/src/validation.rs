@@ -21,6 +21,9 @@ pub fn validate_profile(profile: &OptProfile) -> Result<(), Vec<String>> {
 }
 
 pub fn validate_settings(s: &ProfileSettings) -> Result<(), String> {
+    if s.output_format == "jxl" && !s.convert_only {
+        return Err("JPEG XL output requires Convert Only.".into());
+    }
     if s.threads > 256 {
         return Err("Threads must be between 0 and 256.".into());
     }

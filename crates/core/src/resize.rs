@@ -2,13 +2,18 @@ use std::io::Cursor;
 
 use anyhow::Result;
 use image::metadata::Orientation;
-use image::{DynamicImage, ImageDecoder, ImageFormat, ImageReader, RgbaImage};
+use image::{DynamicImage, ImageDecoder, ImageEncoder, ImageFormat, ImageReader, RgbaImage};
 use shiguredo_svt_av1::{
     ColorFormat, EncodeOptions, Encoder as SvtEncoder, EncoderConfig, FrameData, RcMode, Tune,
 };
 
 use crate::animated_webp::{optimize_animated_webp, AnimatedWebpOutcome};
 use crate::gif::{decode_static_gif, optimize_animated_gif};
+use crate::jxl::{
+    check_jxl_source_dimensions, decode_jxl_image, decode_jxl_image_with_profile,
+    encode_jxl_from_jpeg, encode_jxl_image, inspect_image_source, reconstruct_jpeg,
+    JpegReconstruction,
+};
 use crate::{OptimizeConfig, OutputFormat, ResizeFilter};
 
 #[derive(Debug)]
@@ -34,6 +39,7 @@ pub fn is_image(name: &str) -> bool {
         || lower.ends_with(".bmp")
         || lower.ends_with(".tiff")
         || lower.ends_with(".tif")
+        || lower.ends_with(".jxl")
         || lower.ends_with(".gif")
 }
 
@@ -46,6 +52,9 @@ pub fn output_format(name: &str) -> ImageFormat {
         ImageFormat::WebP
     } else if lower.ends_with(".avif") {
         ImageFormat::Avif
+    } else if lower.ends_with(".jxl") {
+        // JPEG XL has a dedicated decoder path and no image::ImageFormat variant.
+        ImageFormat::Jpeg
     } else if lower.ends_with(".bmp") {
         ImageFormat::Bmp
     } else if lower.ends_with(".tiff") || lower.ends_with(".tif") {
@@ -65,6 +74,62 @@ pub fn resize_image_bytes(
     config: &OptimizeConfig,
 ) -> Result<(Vec<u8>, &'static str)> {
     let lower = entry_name.to_lowercase();
+
+    if matches!(config.output_format, OutputFormat::Jxl) && !config.convert_only {
+        anyhow::bail!("JPEG XL output requires convert-only mode");
+    }
+
+    if lower.ends_with(".jxl") {
+        if config.convert_only
+            && matches!(
+                config.output_format,
+                OutputFormat::Jxl | OutputFormat::Original
+            )
+        {
+            // XL -> XL is a byte-preserving pass-through, after a static-image
+            // decode check so broken or animated inputs cannot be published.
+            decode_jxl_image(data)?;
+            return Ok((data.to_vec(), ".jxl"));
+        }
+        if matches!(config.output_format, OutputFormat::Original) {
+            let decoded = decode_jxl_image(data)?;
+            if target_dimensions(
+                decoded.width(),
+                decoded.height(),
+                config.effective_dimensions().0,
+                config.effective_dimensions().1,
+            )
+            .is_none()
+            {
+                return Ok((data.to_vec(), ".jxl"));
+            }
+            anyhow::bail!(
+                "JPEG XL input needs resizing but Original output cannot change its format; choose an explicit output format"
+            );
+        }
+        if config.convert_only && matches!(config.output_format, OutputFormat::Jpeg) {
+            // Verify the complete pixel codestream before accepting JBRD bytes.
+            // A valid reconstruction box alone is not proof that this is a
+            // decodable static image.
+            let decoded = decode_jxl_image_with_profile(data)?;
+            match reconstruct_jpeg(data) {
+                JpegReconstruction::Restored(jpeg) => {
+                    log::info!("JPEG XL -> JPEG exact JBRD restoration: {entry_name}");
+                    return Ok((jpeg, ".jpg"));
+                }
+                JpegReconstruction::Unavailable(reason) => {
+                    log::info!("JPEG XL -> JPEG pixel fallback ({reason}): {entry_name}");
+                    let encoded = encode_image_with_profile(
+                        decoded.image,
+                        ImageFormat::Jpeg,
+                        config.jpeg_quality,
+                        decoded.icc_profile.as_deref(),
+                    )?;
+                    return Ok((encoded, ".jpg"));
+                }
+            }
+        }
+    }
 
     // Keep animated WebP byte-identical when convert-only requests the same
     // format, including any source Orientation metadata.
@@ -152,11 +217,26 @@ pub fn resize_image_bytes(
             return Ok((data.to_vec(), ".gif"));
         }
 
+        if matches!(config.output_format, OutputFormat::Jxl) {
+            check_jxl_source_dimensions(
+                usize::from(probe.width),
+                usize::from(probe.height),
+                4,
+                1,
+                entry_name,
+            )?;
+            let img = decode_static_gif(data, &config.animated_webp)?;
+            let encoded = encode_jxl_image(&img, None)?;
+            log::info!("image -> JPEG XL lossless pixel encoding: {entry_name}");
+            return Ok((encoded, ".jxl"));
+        }
+
         let (fmt, ext) = match config.output_format {
             OutputFormat::Jpeg => (ImageFormat::Jpeg, ".jpg"),
             OutputFormat::Png => (ImageFormat::Png, ".png"),
             OutputFormat::Webp => (ImageFormat::WebP, ".webp"),
             OutputFormat::Avif => (ImageFormat::Avif, ".avif"),
+            OutputFormat::Jxl => unreachable!("JPEG XL output returned above"),
             // GIF has no static encoder in the selected output policy. PNG is
             // the lossless non-GIF representation for a resized Original GIF.
             OutputFormat::Original => (ImageFormat::Png, ".png"),
@@ -171,11 +251,25 @@ pub fn resize_image_bytes(
         return Ok((encoded, ext));
     }
 
+    if matches!(config.output_format, OutputFormat::Jxl) {
+        if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
+            let encoded = encode_jxl_from_jpeg(data, entry_name)?;
+            log::info!("JPEG -> JPEG XL exact byte restoration verified: {entry_name}");
+            return Ok((encoded, ".jxl"));
+        }
+        let icc_profile = inspect_image_source(data, entry_name)?;
+        let img = decode_static_image(data, &lower, config)?;
+        let encoded = encode_jxl_image(&img, icc_profile.as_deref())?;
+        log::info!("image -> JPEG XL lossless pixel encoding: {entry_name}");
+        return Ok((encoded, ".jxl"));
+    }
+
     let (fmt, ext) = match config.output_format {
         OutputFormat::Jpeg => (ImageFormat::Jpeg, ".jpg"),
         OutputFormat::Png => (ImageFormat::Png, ".png"),
         OutputFormat::Webp => (ImageFormat::WebP, ".webp"),
         OutputFormat::Avif => (ImageFormat::Avif, ".avif"),
+        OutputFormat::Jxl => unreachable!("JPEG XL output returned above"),
         OutputFormat::Original => {
             let f = output_format(entry_name);
             let e = original_ext(entry_name);
@@ -188,7 +282,12 @@ pub fn resize_image_bytes(
         return Ok((data.to_vec(), ext));
     }
 
-    let img = decode_static_image(data, &lower, config)?;
+    let (img, icc_profile) = if lower.ends_with(".jxl") {
+        let decoded = decode_jxl_image_with_profile(data)?;
+        (decoded.image, decoded.icc_profile)
+    } else {
+        (decode_static_image(data, &lower, config)?, None)
+    };
 
     let processed = if config.convert_only {
         img // skip resize entirely
@@ -196,7 +295,8 @@ pub fn resize_image_bytes(
         resize_image(img, config)?
     };
 
-    let encoded = encode_image(processed, fmt, config.jpeg_quality)?;
+    let encoded =
+        encode_image_with_profile(processed, fmt, config.jpeg_quality, icc_profile.as_deref())?;
     Ok((encoded, ext))
 }
 
@@ -217,6 +317,8 @@ fn original_ext(name: &str) -> &'static str {
         ".tiff"
     } else if lower.ends_with(".gif") {
         ".gif"
+    } else if lower.ends_with(".jxl") {
+        ".jxl"
     } else {
         ".jpg"
     }
@@ -227,6 +329,9 @@ fn decode_static_image(
     entry_name: &str,
     config: &OptimizeConfig,
 ) -> Result<DynamicImage> {
+    if entry_name.ends_with(".jxl") {
+        return decode_jxl_image(data);
+    }
     if entry_name.ends_with(".jpg") || entry_name.ends_with(".jpeg") {
         return decode_jpeg(data, config);
     }
@@ -517,6 +622,158 @@ fn encode_image(img: DynamicImage, fmt: ImageFormat, jpeg_quality: u8) -> Result
         }
     }
     Ok(buf)
+}
+
+fn encode_image_with_profile(
+    img: DynamicImage,
+    fmt: ImageFormat,
+    jpeg_quality: u8,
+    icc_profile: Option<&[u8]>,
+) -> Result<Vec<u8>> {
+    let Some(icc_profile) = icc_profile else {
+        return encode_image(img, fmt, jpeg_quality);
+    };
+    let mut buf = Vec::new();
+    match fmt {
+        ImageFormat::Jpeg => {
+            encode_jpeg_with_icc(img, jpeg_quality, icc_profile, &mut buf)?;
+        }
+        ImageFormat::Png => {
+            encode_png_with_icc(&img, icc_profile, &mut buf)?;
+        }
+        ImageFormat::WebP => {
+            // WebP stores RGB(A), so tagging its pixels with a gray ICC profile is invalid.
+            anyhow::ensure!(
+                icc_profile.get(16..20) == Some(b"RGB "),
+                "WebP output cannot preserve this JPEG XL ICC color space; choose PNG or JPEG"
+            );
+            let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(&mut buf);
+            encoder.set_icc_profile(icc_profile.to_vec())?;
+            if img.color().has_alpha() {
+                let pixels = img.into_rgba8();
+                encoder.write_image(
+                    &pixels,
+                    pixels.width(),
+                    pixels.height(),
+                    image::ExtendedColorType::Rgba8,
+                )?;
+            } else {
+                let pixels = img.into_rgb8();
+                encoder.write_image(
+                    &pixels,
+                    pixels.width(),
+                    pixels.height(),
+                    image::ExtendedColorType::Rgb8,
+                )?;
+            }
+        }
+        ImageFormat::Avif => {
+            anyhow::bail!(
+                "AVIF output cannot preserve the embedded JPEG XL ICC profile with the selected encoder"
+            );
+        }
+        _ => return encode_image(img, fmt, jpeg_quality),
+    }
+    Ok(buf)
+}
+
+fn encode_jpeg_with_icc(
+    image: DynamicImage,
+    quality: u8,
+    icc_profile: &[u8],
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    let mut encoder =
+        image::codecs::jpeg::JpegEncoder::new_with_quality(output, quality.clamp(1, 100));
+    encoder.set_icc_profile(icc_profile.to_vec())?;
+    if matches!(
+        image.color(),
+        image::ColorType::L8
+            | image::ColorType::La8
+            | image::ColorType::L16
+            | image::ColorType::La16
+    ) {
+        let gray = image.into_luma8();
+        encoder.write_image(
+            gray.as_raw(),
+            gray.width(),
+            gray.height(),
+            image::ExtendedColorType::L8,
+        )?;
+    } else {
+        let rgb = image.into_rgb8();
+        encoder.write_image(
+            rgb.as_raw(),
+            rgb.width(),
+            rgb.height(),
+            image::ExtendedColorType::Rgb8,
+        )?;
+    }
+    Ok(())
+}
+
+fn encode_png_with_icc(
+    image: &DynamicImage,
+    icc_profile: &[u8],
+    output: &mut Vec<u8>,
+) -> Result<()> {
+    let mut encoder = image::codecs::png::PngEncoder::new(output);
+    encoder.set_icc_profile(icc_profile.to_vec())?;
+    match image {
+        DynamicImage::ImageLuma8(img) => encoder.write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::L8,
+        )?,
+        DynamicImage::ImageLumaA8(img) => encoder.write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::La8,
+        )?,
+        DynamicImage::ImageRgb8(img) => encoder.write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgb8,
+        )?,
+        DynamicImage::ImageRgba8(img) => encoder.write_image(
+            img.as_raw(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgba8,
+        )?,
+        DynamicImage::ImageLuma16(img) => encoder.write_image(
+            image.as_bytes(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::L16,
+        )?,
+        DynamicImage::ImageLumaA16(img) => encoder.write_image(
+            image.as_bytes(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::La16,
+        )?,
+        DynamicImage::ImageRgb16(img) => encoder.write_image(
+            image.as_bytes(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgb16,
+        )?,
+        DynamicImage::ImageRgba16(img) => encoder.write_image(
+            image.as_bytes(),
+            img.width(),
+            img.height(),
+            image::ExtendedColorType::Rgba16,
+        )?,
+        DynamicImage::ImageRgb32F(_) | DynamicImage::ImageRgba32F(_) => anyhow::bail!(
+            "PNG output cannot preserve a JPEG XL ICC profile for floating-point samples"
+        ),
+        _ => anyhow::bail!("PNG output cannot preserve this JPEG XL pixel layout and ICC profile"),
+    }
+    Ok(())
 }
 
 fn encode_jpeg_turbo(img: &DynamicImage, quality: u8) -> Result<Vec<u8>> {

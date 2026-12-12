@@ -43,6 +43,24 @@ and, where needed, in a generated dependency-license report.
 - `libwebp-sys` — MIT Rust bindings and BSD 3-Clause libwebp native library, statically linked
 - These components do not require additional runtime DLLs in the release package. Their exact versions and transitive notices are recorded in `Cargo.lock` and the generated dependency-license report.
 
+## JPEG XL crates
+
+The direct JPEG XL crates disable default features. `jxl` enables `all-simd`; `jixel` enables `avx`, `neon`, `sse`, and `splines` (not `extraslow`); `malmal-jxl-oxide` is used only for JPEG reconstruction. Reconstruction feeds the whole container so metadata after the image is retained. The JXL encode path uses integer pixel APIs; the crate's floating-point image APIs are lossy.
+
+| Package | Version | Declared license | Role |
+| --- | --- | --- | --- |
+| `jixel` | 0.5.15 | BSD-3-Clause OR Apache-2.0 | JPEG XL encoding and JPEG transcoding |
+| `jxl` | 0.8.0 | BSD-3-Clause | JPEG XL decode |
+| `malmal-jxl-oxide` | 0.12.6 | MIT OR Apache-2.0 | JPEG reconstruction attempt only |
+| `malmal-jxl-jbr` | 0.2.2 | MIT OR Apache-2.0 | JPEG reconstruction |
+| `malmal-jxl-render` | 0.12.4 | MIT OR Apache-2.0 | Reconstruction and render support |
+| `jxl-bitstream`, `jxl-coding`, `jxl-color`, `jxl-frame`, `jxl-grid`, `jxl-image`, `jxl-modular`, `jxl-oxide-common`, `jxl-threadpool`, `jxl-vardct` | See `Cargo.lock` | MIT OR Apache-2.0 | `malmal-jxl-oxide` and reconstruction support |
+| `jxl_macros`, `jxl_simd`, `jxl_transforms` | See `Cargo.lock` | BSD-3-Clause | `jxl` implementation support |
+| `alloc-no-stdlib`, `alloc-stdlib` | See `Cargo.lock` | BSD-3-Clause | Brotli support |
+| `array-init` | See `Cargo.lock` | MIT OR Apache-2.0 | `jxl` implementation support |
+| `brotli-decompressor` | See `Cargo.lock` | BSD-3-Clause / MIT | JPEG reconstruction support |
+| `msssim-lite` | 0.1.1 | BSD-3-Clause OR Apache-2.0 | `jixel` implementation support |
+
 
 ## GPUI Kit themes
 

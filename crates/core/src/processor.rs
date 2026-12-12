@@ -253,6 +253,7 @@ struct ProcessedEntry {
 
 enum PipelineMessage {
     Entry(ProcessedEntry),
+    Failure(String),
     End(Result<()>),
 }
 
@@ -684,7 +685,19 @@ where
                                 &*on_progress,
                             )
                         });
-                        let (entry, retained_due_to_static_webp_dimension_limit) = processed;
+                        let (entry, retained_due_to_static_webp_dimension_limit) = match processed {
+                            Ok(processed) => processed,
+                            Err(error) => {
+                                worker_cancelled.store(true, Ordering::Release);
+                                worker_input_limiter.notify_all();
+                                worker_completed_limiter.notify_all();
+                                let _ = result_sender
+                                    .send(PipelineMessage::Failure(format!("{error:#}")));
+                                drop(input_permit);
+                                drop(completed_permit);
+                                break;
+                            }
+                        };
                         let message = PipelineMessage::Entry(ProcessedEntry {
                             index,
                             entry,
@@ -795,12 +808,12 @@ fn process_entry<F>(
     config: &OptimizeConfig,
     archive_path: &str,
     on_progress: &F,
-) -> (ArchiveEntry, bool)
+) -> Result<(ArchiveEntry, bool)>
 where
     F: Fn(ProgressEvent) + Send + Sync,
 {
     if entry.is_directory {
-        return (entry, false);
+        return Ok((entry, false));
     }
 
     let ArchiveEntry {
@@ -810,7 +823,18 @@ where
         ..
     } = entry;
     let (out_data, out_name, retained_due_to_static_webp_dimension_limit) = if is_image(&name) {
-        match resize_image_bytes(&data, &name, config) {
+        let transform = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            resize_image_bytes(&data, &name, config)
+        }))
+        .unwrap_or_else(|panic| {
+            let reason = panic
+                .downcast_ref::<&str>()
+                .copied()
+                .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+                .unwrap_or("non-string panic payload");
+            Err(anyhow::anyhow!("Image transform panicked: {reason}"))
+        });
+        match transform {
             Ok((resized, ext)) => {
                 let output_name = if ext == ".gif" && name.to_lowercase().ends_with(".gif") {
                     name.clone()
@@ -820,9 +844,16 @@ where
                 (resized, output_name, false)
             }
             Err(e) => {
+                if matches!(config.output_format, crate::OutputFormat::Jxl)
+                    || name.to_ascii_lowercase().ends_with(".jxl")
+                {
+                    return Err(e).with_context(|| {
+                        format!("Image transform failed for {name}; the archive was not published")
+                    });
+                }
                 let retained_due_to_static_webp_dimension_limit =
                     e.downcast_ref::<StaticWebpEncodeDimensionLimit>().is_some();
-                log::warn!("Resize failed for {name}: {e}");
+                log::warn!("Image transform failed; retaining input {name}: {e:#}");
                 (
                     data,
                     name.clone(),
@@ -840,7 +871,7 @@ where
         total: total_entries,
     });
 
-    (
+    Ok((
         ArchiveEntry {
             name: out_name,
             data: out_data,
@@ -848,7 +879,7 @@ where
             last_modified,
         },
         retained_due_to_static_webp_dimension_limit,
-    )
+    ))
 }
 
 fn write_ordered_entries(
@@ -859,10 +890,22 @@ fn write_ordered_entries(
     let mut pending = BTreeMap::new();
     let mut next_index = 0;
     let mut producer_result = None;
+    let mut pipeline_error = None;
     let mut retained_due_to_static_webp_dimension_limit = 0;
 
     while let Ok(message) = receiver.recv() {
-        if cancelled.requested.load(Ordering::Acquire) {
+        let message = match message {
+            PipelineMessage::Failure(error) => {
+                pipeline_error.get_or_insert(error);
+                pending.clear();
+                continue;
+            }
+            message => message,
+        };
+        if cancelled.load(Ordering::Acquire) {
+            if let PipelineMessage::End(result) = message {
+                producer_result = Some(result);
+            }
             pending.clear();
             continue;
         }
@@ -879,10 +922,14 @@ fn write_ordered_entries(
                     next_index += 1;
                 }
             }
+            PipelineMessage::Failure(_) => unreachable!(),
             PipelineMessage::End(result) => producer_result = Some(result),
         }
     }
 
+    if let Some(error) = pipeline_error {
+        anyhow::bail!("{error}");
+    }
     producer_result.unwrap_or_else(|| Err(anyhow::anyhow!("archive reader ended unexpectedly")))?;
     if !pending.is_empty() {
         anyhow::bail!("archive entries were not completed in order");

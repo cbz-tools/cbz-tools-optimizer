@@ -227,6 +227,7 @@ impl TabState {
             id,
             path: absolute,
             canonical_path: canonical,
+            input_bytes: metadata.len(),
             status: FileStatus::Pending,
             failure_detail: None,
         });
